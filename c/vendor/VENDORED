@@ -1,4 +1,4 @@
-# Vendored from https://github.com/Computational-Biology-Aachen/mxl-solvers at 983315310619f72ccfa6ec06089323cff6893cb2.
+# Vendored from https://github.com/Computational-Biology-Aachen/mxl-solvers at e1c882d5e25d9dc43daa4e67dc96b360dbd3d53f.
 # Don't edit these files here: change mxl-solvers, then re-run its scripts/vendor.sh.
 da5d9b896c422aa002b6d8fc3c7003a6e6345454afd700ae65fa3cd944ab12e5  radau5.c
 8d2173c6ae898e77a71c2dc52e027ce2b6185d91170bd5f031b185aff6e1d354  dc_decsol.c
@@ -114,4 +114,4 @@ acc17ac1685b3ef154387b62ec8fe8f2b93d634c820d59d04b6d044f5c73bd66  sundials/src/s
 221e59f5e910fd7f94e44f0dac77436a11338c285c6346232e4a850a50da0e94  SCIPY-LICENCE.txt
 d83f244e1bef3d00a88d043d37d9cd2493c7aa19c9fbf35a837b310e867897a6  SUNDIALS-LICENCE.txt
 5cb9c6b0ca7c09b26fe2d1f9ef45231086c9ea2cdb32eb5f9dce7012e2364bc2  SUNDIALS-NOTICE.txt
-ed87d347f0752da252ef700a1053338e10eda1e5be7f769688563a172b21ad2c  finite_jacobian.h
+259c2dbed2a135cdb7be33b58733c7ea2f85142f9a06543508e2bbb0d4c8f63e  finite_jacobian.h
