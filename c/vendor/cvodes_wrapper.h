@@ -19,7 +19,7 @@
 
 /* Length of run_cvode_sens' stats: steps, f evaluations, sensitivity-RHS evaluations,
  * sensitivity error-test failures, steps whose sensitivity solve failed, sensitivity
- * nonlinear convergence failures. */
+ * nonlinear convergence failures. The last three only count with CVS_STAGGERED. */
 #define CVS_N_STATS 6
 
 int run_cvode(int n, double t_start, double t_end, double *y, double *rpar, double rtol, double atol,

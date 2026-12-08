@@ -1,4 +1,4 @@
-# Vendored from https://github.com/Computational-Biology-Aachen/mxl-solvers at cac1bb271fc12b91b8f12e0a00ee89f5618d6ab5.
+# Vendored from https://github.com/Computational-Biology-Aachen/mxl-solvers at 9d4bc8a1ee6b2713203e85cd028ccd63df441b09.
 # Don't edit these files here: change mxl-solvers, then re-run its scripts/vendor.sh.
 da5d9b896c422aa002b6d8fc3c7003a6e6345454afd700ae65fa3cd944ab12e5  radau5.c
 8d2173c6ae898e77a71c2dc52e027ce2b6185d91170bd5f031b185aff6e1d354  dc_decsol.c
@@ -38,8 +38,8 @@ dc6c15799c362b8e3a71e8815ae70b92c2ecc47a4653ea01ca834e7c5a412d3a  nordsieck_tape
 d83f244e1bef3d00a88d043d37d9cd2493c7aa19c9fbf35a837b310e867897a6  SUNDIALS-LICENCE.txt
 5cb9c6b0ca7c09b26fe2d1f9ef45231086c9ea2cdb32eb5f9dce7012e2364bc2  SUNDIALS-NOTICE.txt
 259c2dbed2a135cdb7be33b58733c7ea2f85142f9a06543508e2bbb0d4c8f63e  finite_jacobian.h
-03b0004fa0eb3d3b67a76b6db486a960e5fe5f8e043d42a10f85265385cd932d  cvodes_wrapper.c
-c40aad348e9eef9b1b767f601d68f153a023835c97ecd24279a6e7511ea603ca  cvodes_wrapper.h
+32af57e7a8c27209b4f1f0737ba3f4c59ba9171e05ab5113b9cef681ad342c51  cvodes_wrapper.c
+54006fc0467255ef136da6cbd7ba9d4a6aa9e49c7505739f35561ac39b7ec573  cvodes_wrapper.h
 ff75fd1fbd97f5f3782ac06d9fff9195d0df4d037e101b67d5e7768396a483bb  sundials/include/cvodes/cvodes.h
 729f97a879f07ae80c3acb07f2257bb046d0f5fa60afe3342399c279571c0dd6  sundials/include/cvodes/cvodes_diag.h
 343a3b68c861c3694a14cdcba884a708757d9657410ebe103e89468196b4221c  sundials/include/cvodes/cvodes_ls.h

@@ -282,8 +282,10 @@ int run_cvode(int n, double t_start, double t_end, double *y, double *rpar, doub
  * f is the states' RHS (n_y outputs), jac its compiled Jacobian (column-major, NULL for
  * difference quotients), aug the augmented RHS (this file's header), ism CVS_SIMULTANEOUS
  * or CVS_STAGGERED. The recorded rows have y_aug's layout. stats (CVS_N_STATS, may be NULL)
- * receives the counters of cvodes_wrapper.h, also on failure, so a caller can tell a failed
- * sensitivity solve (stats[3..5] > 0) from a failed state solve. Additional failure flags:
+ * receives the counters of cvodes_wrapper.h, also on failure. With CVS_STAGGERED they tell a
+ * failed sensitivity solve (stats[3..5] > 0) from a failed state solve; CVS_SIMULTANEOUS
+ * counts every failure as the states' (CVODES' own counters), so stats[3..5] stay 0 there.
+ * Additional failure flags:
  * CV_SRHSFUNC_FAIL (-41) and friends when the sensitivity RHS keeps failing.
  */
 int run_cvode_sens(int n_y, int n_s, ModelFn f, ModelFn jac, ModelFn aug, int ism, int adams,
