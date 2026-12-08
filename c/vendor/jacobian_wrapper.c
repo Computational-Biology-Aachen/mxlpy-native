@@ -218,8 +218,9 @@ typedef struct {
 
   PriorTable priors; /* rows after the data rows, see jacobian_set_priors */
   /* The value of every residual at an infeasible trial point: at least 1e3
-   * times the largest residual of any finite evaluation without penalties
-   * (so lmder's actred test always rejects it), 1e5 at least. Grows only, so
+   * times the largest residual of any finite evaluation, the penalty rows of
+   * failed solves left out (so lmder's actred test always rejects it), 1e5 at
+   * least. Grows only, so
    * it stays above the residuals of the accepted point across chunks. */
   double infeasible_value;
 } JacobianSession;
@@ -471,12 +472,15 @@ static int jacobian_fcn(void *p, int m, int n, const double *x, double *fvec,
       return -1;
     }
     free(pars_full);
-    /* Penalised rows (a failed ODE solve) must not inflate it. */
-    if (n_penalised == 0) {
+    /* From the other rows when some are penalised (a failed ODE solve): those
+     * must not inflate it, but large residuals next to them must still raise
+     * it. P >= 1e5 = 100 * EXP_PENALTY keeps it above the penalty rows. */
+    {
       double big = 1.0;
       int finite = 1;
       for (int k = 0; k < m; k++) {
         if (!isfinite(fvec[k])) finite = 0;
+        else if (n_penalised > 0 && fabs(fvec[k]) == EXP_PENALTY) continue;
         else if (fabs(fvec[k]) > big) big = fabs(fvec[k]);
       }
       if (finite && 1e3 * big > s->infeasible_value) s->infeasible_value = 1e3 * big;
