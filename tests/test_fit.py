@@ -146,3 +146,80 @@ def test_cancel_fn_stops_the_fit_at_an_accepted_point() -> None:
     finally:
         lib.mxn_fit_set_cancel_fn(None)
         lib.mxn_fit_free()
+
+
+def _init_decay(lib: ct.CDLL, k0: float) -> int:
+    t = [0.5 * (j + 1) for j in range(6)]
+    data = [2.0 * math.exp(-0.7 * tj) for tj in t]
+    lib.mxn_fit_set_fns(ct.cast(_decay, ct.c_void_p), ct.cast(_decay_aug, ct.c_void_p), None, None)
+    return lib.mxn_fit_init(
+        1, _doubles(2.0), 1, _doubles(k0), 1, _ints(0), _ints(0),
+        1, _ints(0), _ints(0), _doubles(1.0),
+        0, _ints(), 1, _ints(_TIME_COURSE),
+        _ints(1), _ints(len(t)), 1, _doubles(t[-1]), _doubles(),
+        len(t), _doubles(*t), _doubles(*data), 0, _RADAU5, 1e-10, 1e-12, 1e-10, 1e6,
+    )  # fmt: skip
+
+
+def _set_normal_prior(lib: ct.CDLL, loc: float, scale: float, mult: float) -> int:
+    lib.mxn_fit_set_priors.argtypes = [
+        ct.c_int,
+        ct.POINTER(ct.c_int),
+        ct.POINTER(ct.c_int),
+        _DP,
+        _DP,
+        _DP,
+        _DP,
+    ]
+    return lib.mxn_fit_set_priors(
+        1, _ints(0), _ints(0), _doubles(loc), _doubles(loc), _doubles(scale), _doubles(mult)
+    )
+
+
+def _run_fit(lib: ct.CDLL) -> int:
+    info = 0
+    for _ in range(20):
+        info = lib.mxn_fit_chunk(50)
+        if info != 5:
+            break
+    return info
+
+
+def test_normal_prior_is_a_residual_row_after_the_data() -> None:
+    lib = mxlpy_native.load()
+    _setup(lib)
+    assert _set_normal_prior(lib, loc=0.7, scale=0.5, mult=2.0) == 0
+    try:
+        assert _init_decay(lib, 1.5) == 0
+        assert 1 <= _run_fit(lib) <= 4
+        out = _doubles(0.0)
+        lib.mxn_fit_params(out)
+        assert out[0] == pytest.approx(0.7, rel=1e-8)
+        # 6 data rows, then the prior row d/dk 2 (k - 0.7) / 0.5 = 4
+        jac = _doubles(*[0.0] * 7)
+        assert lib.mxn_fit_jacobian(jac) == 0
+        assert jac[6] == pytest.approx(4.0, rel=1e-12)
+    finally:
+        lib.mxn_fit_free()
+
+
+def test_conflicting_prior_moves_the_optimum_and_does_not_carry_over() -> None:
+    lib = mxlpy_native.load()
+    _setup(lib)
+    _set_normal_prior(lib, loc=1.2, scale=1.0, mult=1e3)
+    try:
+        assert _init_decay(lib, 1.5) == 0
+        with_prior = lib.mxn_fit_residual_norm()
+        assert 1 <= _run_fit(lib) <= 4
+        out = _doubles(0.0)
+        lib.mxn_fit_params(out)
+        assert abs(out[0] - 1.2) < 1e-3 < abs(out[0] - 0.7)
+        lib.mxn_fit_free()
+        # The table went with the previous init
+        assert _init_decay(lib, 1.5) == 0
+        assert lib.mxn_fit_residual_norm() < with_prior
+        assert 1 <= _run_fit(lib) <= 4
+        lib.mxn_fit_params(out)
+        assert out[0] == pytest.approx(0.7, rel=1e-8)
+    finally:
+        lib.mxn_fit_free()

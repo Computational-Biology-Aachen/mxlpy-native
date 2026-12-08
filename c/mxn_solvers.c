@@ -26,7 +26,7 @@
 
 /* Bump whenever an exported signature or its meaning changes, together with ABI_VERSION
  * in mxlpy_native/__init__.py and the version MxlPy's Native integrator expects. */
-#define MXN_ABI_VERSION 6
+#define MXN_ABI_VERSION 7
 MXN_API int mxn_abi_version(void) { return MXN_ABI_VERSION; }
 
 extern int radau5_(integer *n, U_fp fcn, doublereal *x, doublereal *y, doublereal *xend, doublereal *h,
@@ -354,6 +354,7 @@ void set_derived_grad_fn(intptr_t fn);
 void jacobian_set_plain_fn(intptr_t fn);
 void jacobian_set_augmented_fn(intptr_t fn);
 void jacobian_set_cancel_fn(intptr_t fn);
+int jacobian_set_priors(int n, int *col, int *transform, double *lo, double *hi, double *scale, double *mult);
 int jacobian_init(int n_y, double *y0, int n_pars, double *pars, int n_theta, int *theta_idx,
                   int *log_flags, int n_targets, int *target_kind, int *target_index, double *target_scale,
                   int n_ovr, int *ovr_idx, int n_exp, int *exp_kind, int *exp_n_seg, int *exp_n_points,
@@ -384,9 +385,22 @@ MXN_API void mxn_fit_set_fns(intptr_t plain, intptr_t augmented, intptr_t derive
  * Global, like mxn_fit_set_fns: reset it to 0 when the function's owner goes away. */
 MXN_API void mxn_fit_set_cancel_fn(intptr_t cancel) { jacobian_set_cancel_fn(cancel); }
 
-/* Arguments as jacobian_init (fit_experiments.h): returns 0, -1 out of memory, -2 a log
- * parameter isn't positive, -3 inconsistent experiments, -4 a fitted parameter is overridden,
- * -5 derived targets without derived functions. */
+/* Prior rows of the next mxn_fit_init (copied; that init takes them over, so a fit without
+ * this call has none). Row i: r = mult * f(T(theta[col])), T = identity (0), ln (1) or log10
+ * (2) of the fitted parameter col (an index into theta_idx), f(u) = (u - hi) / scale above hi,
+ * (u - lo) / scale below lo and 0 in between (inclusive). lo = hi gives a Normal prior,
+ * scale = 0 a hard box (trial points outside are rejected). The rows follow the data rows in
+ * the residual vector and count towards m >= n. n = 0 clears. Returns 0, -1 out of memory. */
+MXN_API int mxn_fit_set_priors(int n, int *col, int *transform, double *lo, double *hi, double *scale,
+                               double *mult) {
+    return jacobian_set_priors(n, col, transform, lo, hi, scale, mult);
+}
+
+/* Arguments as jacobian_init (fit_experiments.h): returns 0, -1 out of memory, -2 a fitted
+ * parameter is non-finite, a log parameter isn't positive or a start lies outside the support
+ * of a prior, -3 inconsistent experiments, -4 a fitted parameter is overridden, -5 derived
+ * targets without derived functions, -6 a bad theta index, -7 fewer residuals than fitted
+ * parameters, -8 an invalid prior table. */
 MXN_API int mxn_fit_init(int n_y, double *y0, int n_pars, double *pars, int n_theta, int *theta_idx,
                          int *log_flags, int n_targets, int *target_kind, int *target_index,
                          double *target_scale, int n_ovr, int *ovr_idx, int n_exp, int *exp_kind,
@@ -409,8 +423,9 @@ MXN_API double mxn_fit_residual_norm(void) { return jacobian_get_residual_norm()
 MXN_API void mxn_fit_params(double *out) { jacobian_get_params(out); }
 /* Model values at the data points (n_targets * n_points, NaN for failed experiments). */
 MXN_API int mxn_fit_predictions(double *out) { return jacobian_get_predictions(out); }
-/* Residual Jacobian at the current parameters, column-major (n_targets * n_points, n_theta),
- * with respect to the natural logarithm of log-fitted parameters. */
+/* Residual Jacobian at the current parameters, column-major (n_targets * n_points + n_priors,
+ * n_theta; the prior rows last), with respect to the natural logarithm of log-fitted
+ * parameters. */
 MXN_API int mxn_fit_jacobian(double *out) { return jacobian_get_jacobian(out); }
 MXN_API void mxn_fit_free(void) { jacobian_free(); }
 
