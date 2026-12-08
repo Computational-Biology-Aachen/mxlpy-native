@@ -33,9 +33,10 @@ extern int run_cvode(int n, double t_start, double t_end, double *y, double *rpa
 extern int run_cvode_sens(int n_y, int n_s, ModelFn f, ModelFn jac, ModelFn aug, int ism,
                           int adams, double t_start, double t_end, double *y_aug, double *rpar,
                           double rtol, double atol, double h_init, int nmax, double *stats);
-/* The sensitivity corrector of SOLVER_CVODE_*'s augmented walks: CVS_STAGGERED (2) of
- * cvodes_wrapper.h. */
-#define FIT_CVODE_ISM 2
+/* The sensitivity corrector of SOLVER_CVODE_*'s augmented walks: CVS_SIMULTANEOUS (1) of
+ * cvodes_wrapper.h. Benchmarked against staggered (MxlPy #233, 2026-12-08: n in {2,20,100} x
+ * m in {2,10,50,200}): as fast natively, and staggered stalled on a stiff case simultaneous solves. */
+#define FIT_CVODE_ISM 1
 
 DerivedFn g_derived_fn = NULL;
 DerivedFn g_derived_grad_fn = NULL;
