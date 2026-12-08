@@ -80,6 +80,19 @@ void jacobian_set_progress_fn(intptr_t table_idx) {
   g_progress_fn = (ProgressFn)(intptr_t)table_idx;
 }
 
+/* Polled after every evaluation inside jacobian_fcn (the iflag==1 residuals
+ * and the iflag==2 Jacobian, where report_jacobian_progress runs): non-zero
+ * stops the fit with FIT_CANCELLED, leaving the parameters at lmder's last
+ * accepted point. A separate hook, not a return value of ProgressFn: callers
+ * already register void progress functions, and calling one through an int
+ * function type traps in wasm (call_indirect checks the signature).
+ * Registered once, globally; 0 (NULL) never cancels. */
+typedef int (*CancelFn)(void);
+static CancelFn g_cancel_fn = NULL;
+void jacobian_set_cancel_fn(intptr_t table_idx) {
+  g_cancel_fn = (CancelFn)(intptr_t)table_idx;
+}
+
 /* ------------------------------------------------------------------ */
 /* Fit session state — persists across jacobian_chunk() calls.        */
 /* ------------------------------------------------------------------ */
@@ -89,6 +102,9 @@ void jacobian_set_progress_fn(intptr_t table_idx) {
  * it as an early-abort iflag, distinct from -1's genuine allocation
  * failure). */
 #define FIT_TARGET_REACHED (-2)
+/* The registered cancel function asked to stop (g_cancel_fn). Negative for the
+ * same reason: lmder aborts on a negative iflag and returns it as info. */
+#define FIT_CANCELLED (-3)
 
 typedef struct {
   ExpProblem P; /* y0, targets, experiments, solver settings */
@@ -270,6 +286,9 @@ static int jacobian_fcn(void *p, int m, int n, const double *x, double *fvec,
     }
     free(pars_full);
     report_jacobian_progress(s, m, fvec);
+    /* lmder evaluates trial points into a work array and only copies them
+     * into x on acceptance, so x stays at the last accepted point. */
+    if (g_cancel_fn && g_cancel_fn()) return FIT_CANCELLED;
 
     /* Same target-reached short-circuit as fit_wrapper.c's fit_fcn, checked
      * only on the real trial-point evaluation (iflag==1). */
@@ -291,6 +310,7 @@ static int jacobian_fcn(void *p, int m, int n, const double *x, double *fvec,
   free(pars_full);
   if (rc < 0) return -1;
   report_jacobian_progress(s, m, fvec);
+  if (g_cancel_fn && g_cancel_fn()) return FIT_CANCELLED;
   return 1;
 }
 
@@ -414,7 +434,9 @@ int jacobian_init(int n_y, double *y0, int n_pars, double *pars, int n_theta,
  *
  * Return codes: identical meaning to fit_wrapper.c's fit_chunk (5 = budget
  * exhausted; 1-4 = converged; 0,6,7,8 = stopped without full convergence;
- * FIT_TARGET_REACHED = -2; -1 = allocation failure).
+ * FIT_TARGET_REACHED = -2; -1 = allocation failure), plus FIT_CANCELLED = -3
+ * when the registered cancel function asked to stop (jacobian_set_cancel_fn;
+ * the parameters stay at the last accepted point).
  */
 int jacobian_chunk(int maxfev) {
   JacobianSession *s = g_jac;
@@ -497,6 +519,7 @@ int jacobian_chunk(int maxfev) {
     budgetLeft -= nfev;
     if (info == 5) break;
     if (info == FIT_TARGET_REACHED) break;
+    if (info == FIT_CANCELLED) break;
 
     double diff = 0.0, base = 0.0;
     for (int i = 0; i < n; i++) {

@@ -934,7 +934,53 @@ typedef struct {
   DaModelFn derived_grad;
   int n_theta;
   double *dlam, *dtheta, *dgrad, *nu, *stage;
+  double *unit, *dlam1, *dtheta1, *jacm; /* scratch of vjp() */
 } DaBack;
+
+static int all_finite(int n, const double *v) {
+  for (int i = 0; i < n; i++) {
+    if (!isfinite(v[i])) return 0;
+  }
+  return 1;
+}
+
+/* B->dlam = -J^T w and B->dtheta = -(df/dtheta)^T w at (t, y), as `adjoint`.
+ *
+ * A Jacobian entry that isn't finite (e.g. d sqrt(x)/dx at x = 0) makes the
+ * compiled product NaN even where its cotangent w_i is exactly 0, although
+ * the product has no f_i term then. A non-finite result is recomputed:
+ * dlam from the rows of the model's own Jacobian with w_i != 0 (rows with
+ * w_i = 0 contribute 0, a non-finite entry with w_i != 0 stays non-finite and
+ * fails as DA_NOT_FINITE later), dtheta as sum_{w_i != 0} w_i (df/dtheta)^T e_i
+ * from the compiled product (exact unless another row's df/dtheta isn't
+ * finite there). */
+static void vjp(const DaTape *T, DaBack *B, int n, double t, double *y, double *w,
+                double *pars) {
+  const int nt = B->n_theta;
+  B->adjoint(n, t, y, w, pars, B->dlam, B->dtheta);
+  if (all_finite(n, B->dlam) && all_finite(nt, B->dtheta)) return;
+  if (!all_finite(n, B->dlam)) {
+    T->jac(n, t, y, B->jacm, pars); /* column-major, J[row + col n] */
+    for (int r = 0; r < n; r++) {
+      double v = 0.0;
+      for (int i = 0; i < n; i++) {
+        if (w[i] != 0.0) v += w[i] * B->jacm[i + (size_t)r * n];
+      }
+      B->dlam[r] = -v;
+    }
+  }
+  if (!all_finite(nt, B->dtheta)) {
+    memset(B->dtheta, 0, (size_t)nt * sizeof(double));
+    memset(B->unit, 0, (size_t)n * sizeof(double));
+    for (int i = 0; i < n; i++) {
+      if (w[i] == 0.0) continue;
+      B->unit[i] = 1.0;
+      B->adjoint(n, t, y, B->unit, pars, B->dlam1, B->dtheta1);
+      B->unit[i] = 0.0;
+      for (int q = 0; q < nt; q++) B->dtheta[q] += w[i] * B->dtheta1[q];
+    }
+  }
+}
 
 /* The state cotangent of point j (into w, n) and its direct parameter
  * contribution (added to grad). Returns 0 if the cotangent is all zero. */
@@ -1012,7 +1058,7 @@ static int rd_step_vjp(const DaTape *T, DaBack *B, int step, double *ybar, doubl
       nu[r] = h * v;
     }
     for (int i = 0; i < n; i++) stage[i] = y[i] + z[j * n + i];
-    B->adjoint(n, x + RC[j] * h, stage, nu, pars, B->dlam, B->dtheta);
+    vjp(T, B, n, x + RC[j] * h, stage, nu, pars);
     for (int i = 0; i < n; i++) ybar[i] -= B->dlam[i];
     for (int q = 0; q < nt; q++) grad[q] -= B->dtheta[q];
   }
@@ -1191,7 +1237,7 @@ static int nt_backward(const DaTape *T, DaBack *B, const double *cotangent, doub
         break;
       }
       sol_(&N, &N, M, ab, ip);
-      B->adjoint(n, t, y, ab, pars, B->dlam, B->dtheta);
+      vjp(T, B, n, t, y, ab, pars);
       for (int i = 0; i < n; i++) {
         ZB(0)[i] -= b * B->dlam[i];
         ZB(1)[i] -= d * ab[i];
@@ -1207,7 +1253,7 @@ static int nt_backward(const DaTape *T, DaBack *B, const double *cotangent, doub
       const double t = a[1], h = a[2];
       double *y = (double *)(a + 3);
       double *pars = T->seg_pars + (size_t)seg * (size_t)T->n_pars;
-      B->adjoint(n, t, y, ZB(1), pars, B->dlam, B->dtheta);
+      vjp(T, B, n, t, y, ZB(1), pars);
       double *dst = code == NT_INIT ? cbar : ZB(0);
       for (int i = 0; i < n; i++) dst[i] -= h * B->dlam[i];
       for (int q = 0; q < nt; q++) grad[q] -= h * B->dtheta[q];
@@ -1257,8 +1303,15 @@ int da_backward(DaTape *T, intptr_t adjoint, intptr_t derived_grad, int n_theta,
   B.dgrad = (double *)malloc(nd * (size_t)(n + n_theta) * sizeof(double));
   B.nu = (double *)malloc((size_t)n * sizeof(double));
   B.stage = (double *)malloc((size_t)n * sizeof(double));
+  B.unit = (double *)malloc((size_t)n * sizeof(double));
+  B.dlam1 = (double *)malloc((size_t)n * sizeof(double));
+  B.dtheta1 = (double *)malloc((size_t)(n_theta > 0 ? n_theta : 1) * sizeof(double));
+  B.jacm = (double *)malloc((size_t)n * (size_t)n * sizeof(double));
   double *ybar = (double *)calloc((size_t)n, sizeof(double));
-  int status = (B.dlam && B.dtheta && B.dgrad && B.nu && B.stage && ybar) ? 0 : DA_NO_MEMORY;
+  int status = (B.dlam && B.dtheta && B.dgrad && B.nu && B.stage && B.unit && B.dlam1 &&
+                B.dtheta1 && B.jacm && ybar)
+                   ? 0
+                   : DA_NO_MEMORY;
   memset(out_grad, 0, (size_t)n_theta * sizeof(double));
   if (status == 0) {
     status = T->method == DA_METHOD_RADAU5 ? rd_backward(T, &B, cotangent, out_grad, ybar)
@@ -1278,6 +1331,10 @@ int da_backward(DaTape *T, intptr_t adjoint, intptr_t derived_grad, int n_theta,
   free(B.dgrad);
   free(B.nu);
   free(B.stage);
+  free(B.unit);
+  free(B.dlam1);
+  free(B.dtheta1);
+  free(B.jacm);
   free(ybar);
   return status;
 }
