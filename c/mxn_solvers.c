@@ -26,7 +26,7 @@
 
 /* Bump whenever an exported signature or its meaning changes, together with ABI_VERSION
  * in mxlpy_native/__init__.py and the version MxlPy's Native integrator expects. */
-#define MXN_ABI_VERSION 5
+#define MXN_ABI_VERSION 6
 MXN_API int mxn_abi_version(void) { return MXN_ABI_VERSION; }
 
 extern int radau5_(integer *n, U_fp fcn, doublereal *x, doublereal *y, doublereal *xend, doublereal *h,
@@ -353,6 +353,7 @@ void set_derived_fn(intptr_t fn);
 void set_derived_grad_fn(intptr_t fn);
 void jacobian_set_plain_fn(intptr_t fn);
 void jacobian_set_augmented_fn(intptr_t fn);
+void jacobian_set_cancel_fn(intptr_t fn);
 int jacobian_init(int n_y, double *y0, int n_pars, double *pars, int n_theta, int *theta_idx,
                   int *log_flags, int n_targets, int *target_kind, int *target_index, double *target_scale,
                   int n_ovr, int *ovr_idx, int n_exp, int *exp_kind, int *exp_n_seg, int *exp_n_points,
@@ -378,6 +379,11 @@ MXN_API void mxn_fit_set_fns(intptr_t plain, intptr_t augmented, intptr_t derive
     set_derived_grad_fn(derived_grad);
 }
 
+/* int cancel(void), polled after every residual and Jacobian evaluation of mxn_fit_chunk:
+ * non-zero stops it with -3, the parameters at the last accepted point. 0 never cancels.
+ * Global, like mxn_fit_set_fns: reset it to 0 when the function's owner goes away. */
+MXN_API void mxn_fit_set_cancel_fn(intptr_t cancel) { jacobian_set_cancel_fn(cancel); }
+
 /* Arguments as jacobian_init (fit_experiments.h): returns 0, -1 out of memory, -2 a log
  * parameter isn't positive, -3 inconsistent experiments, -4 a fitted parameter is overridden,
  * -5 derived targets without derived functions. */
@@ -394,7 +400,8 @@ MXN_API int mxn_fit_init(int n_y, double *y0, int n_pars, double *pars, int n_th
 }
 
 /* Runs lmder for at most maxfev residual evaluations. Returns MINPACK's info: 1-4 converged,
- * 5 out of evaluations (call again to continue), others failed. */
+ * 5 out of evaluations (call again to continue), -3 cancelled (mxn_fit_set_cancel_fn), others
+ * failed. */
 MXN_API int mxn_fit_chunk(int maxfev) { return jacobian_chunk(maxfev); }
 MXN_API int mxn_fit_nfev(void) { return jacobian_get_nfev(); }
 MXN_API double mxn_fit_residual_norm(void) { return jacobian_get_residual_norm(); }

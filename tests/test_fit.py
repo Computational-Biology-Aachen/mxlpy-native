@@ -105,3 +105,44 @@ def test_fit_rejects_non_positive_log_parameter() -> None:
     )  # fmt: skip
     assert rc == -2
     lib.mxn_fit_free()
+
+
+_CANCEL_FN = ct.CFUNCTYPE(ct.c_int)
+
+
+def test_cancel_fn_stops_the_fit_at_an_accepted_point() -> None:
+    lib = mxlpy_native.load()
+    _setup(lib)
+    lib.mxn_fit_set_cancel_fn.argtypes = [ct.c_void_p]
+    t = [0.5 * (j + 1) for j in range(6)]
+    data = [2.0 * math.exp(-0.7 * tj) for tj in t]
+    polls = []
+
+    @_CANCEL_FN
+    def cancel() -> int:
+        polls.append(1)
+        return int(len(polls) >= 6)
+
+    lib.mxn_fit_set_fns(ct.cast(_decay, ct.c_void_p), ct.cast(_decay_aug, ct.c_void_p), None, None)
+    lib.mxn_fit_set_cancel_fn(ct.cast(cancel, ct.c_void_p))
+    try:
+        rc = lib.mxn_fit_init(
+            1, _doubles(2.0), 1, _doubles(1.5), 1, _ints(0), _ints(0),
+            1, _ints(0), _ints(0), _doubles(1.0),
+            0, _ints(), 1, _ints(_TIME_COURSE),
+            _ints(1), _ints(len(t)), 1, _doubles(t[-1]), _doubles(),
+            len(t), _doubles(*t), _doubles(*data), 0, _RADAU5, 1e-10, 1e-12, 1e-10, 1e6,
+        )  # fmt: skip
+        assert rc == 0
+        start = lib.mxn_fit_residual_norm()
+        assert lib.mxn_fit_chunk(100) == -3
+        # One poll per evaluation, the first by mxn_fit_init's residual
+        assert len(polls) == 6
+        out = _doubles(0.0)
+        lib.mxn_fit_params(out)
+        # Moved towards the optimum, and the norm reported is that of these parameters
+        assert abs(out[0] - 0.7) < abs(1.5 - 0.7)
+        assert lib.mxn_fit_residual_norm() < start
+    finally:
+        lib.mxn_fit_set_cancel_fn(None)
+        lib.mxn_fit_free()
