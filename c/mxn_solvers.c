@@ -1,13 +1,14 @@
 /* RADAU5, LSODA and CVODE for MxlPy's Native integrator, returning values at requested
- * time points. The same source builds the native wheel and solvers.wasm. The solvers
- * themselves are vendored from mxl-solvers (see vendor/VENDORED); CVODE is SUNDIALS'
- * (vendor/sundials, BSD-3-Clause, see vendor/SUNDIALS-LICENCE.txt). RADAU5 and this
- * file keep global state, so only one solve can run at a time in a process. */
+ * time points, and CVODES' forward sensitivities. The same source builds the native wheel
+ * and solvers.wasm. The solvers themselves are vendored from mxl-solvers (see
+ * vendor/VENDORED); CVODES is SUNDIALS' (vendor/sundials, BSD-3-Clause, see
+ * vendor/SUNDIALS-LICENCE.txt). RADAU5 and this file keep global state, so only one solve
+ * can run at a time in a process. */
 #include "discrete_adjoint.h"
 #include "f2c.h"
 #include "finite_jacobian.h"
 #include "lsoda.h"
-#include <cvode/cvode.h>
+#include <cvodes/cvodes.h>
 #include <nvector/nvector_serial.h>
 #include <sunlinsol/sunlinsol_dense.h>
 #include <sunmatrix/sunmatrix_dense.h>
@@ -26,7 +27,7 @@
 
 /* Bump whenever an exported signature or its meaning changes, together with ABI_VERSION
  * in mxlpy_native/__init__.py and the version MxlPy's Native integrator expects. */
-#define MXN_ABI_VERSION 7
+#define MXN_ABI_VERSION 8
 MXN_API int mxn_abi_version(void) { return MXN_ABI_VERSION; }
 
 extern int radau5_(integer *n, U_fp fcn, doublereal *x, doublereal *y, doublereal *xend, doublereal *h,
@@ -333,6 +334,44 @@ MXN_API int mxn_cvode(int n, double *y, double *pars, intptr_t jac, double rtol,
     return 1;
 }
 
+/* Same contract as mxn_cvode, for the states and n_s forward sensitivities by CVODES' own
+ * corrector (mxl-solvers' run_cvode_sens, see cvodes_wrapper.c): y_aug = [y, S_0, ...,
+ * S_{n_s-1}] (n_y (1 + n_s) values, parameter-major; S_j(t_out[0]) as given), model the
+ * states' RHS (n_y outputs), jac its compiled Jacobian (0: difference quotients), augmented
+ * the augmented RHS (n_y (1 + n_s) outputs), the sensitivity RHS of all directions at once.
+ * ism: 1 simultaneous, 2 staggered corrector. y_out receives n_out rows of y_aug's layout;
+ * y_aug the values at t_out[n_out - 1]. stats (6 values, see cvodes_wrapper.h): steps,
+ * f evaluations, sensitivity-RHS evaluations, sensitivity error-test failures, steps whose
+ * sensitivity solve failed, sensitivity convergence failures, also on failure. Returns 1, or
+ * CVODES' negative flag (as mxn_cvode, plus -41 .. -44 for a failing sensitivity RHS), -98
+ * stalled, -99 out of memory or a non-finite result. */
+/* mxl-solvers' cvodes_wrapper.c and solver_common.c (declared here: their headers repeat the
+ * ModelFn typedef) */
+int run_cvode_sens(int n_y, int n_s, ModelFn f, ModelFn jac, ModelFn aug, int ism, int adams, double t_start,
+                   double t_end, double *y_aug, double *rpar, double rtol, double atol, double h_init, int nmax,
+                   double *stats);
+void init_output(int capacity, int dim);
+void set_output_grid(const double *t, int n);
+int get_out_n(void);
+double *get_out_y(void);
+void free_output(void);
+
+MXN_API int mxn_cvode_sens(intptr_t model, intptr_t jac, intptr_t augmented, int n_y, int n_s, double *y_aug,
+                           double *pars, double rtol, double atol, int nmax, int adams, int ism, int n_out,
+                           const double *t_out, double *y_out, double *stats) {
+    if (n_s < 0 || n_out < 1) return CV_ILL_INPUT;
+    const int n_aug = n_y * (1 + n_s);
+    if (bad_request(n_aug, y_aug, rtol, atol, n_out, t_out)) return CV_ILL_INPUT;
+    init_output(n_out, n_aug);
+    set_output_grid(t_out, n_out);
+    int flag = run_cvode_sens(n_y, n_s, (ModelFn)model, (ModelFn)jac, (ModelFn)augmented, ism, adams, t_out[0],
+                              t_out[n_out - 1], y_aug, pars, rtol, atol, 0.0, nmax, stats);
+    if (flag == 1 && get_out_n() != n_out) flag = -99;
+    if (flag == 1) memcpy(y_out, get_out_y(), (size_t)n_out * (size_t)n_aug * sizeof(double));
+    free_output();
+    return flag;
+}
+
 /* Evaluates fn once per row of y, writing n_out values per row into out. */
 MXN_API void mxn_eval_rows(intptr_t fn, int n, int n_out, int rows, const double *t, double *y, double *out,
                            double *pars) {
@@ -388,9 +427,10 @@ MXN_API void mxn_fit_set_cancel_fn(intptr_t cancel) { jacobian_set_cancel_fn(can
 /* Prior rows of the next mxn_fit_init (copied; that init takes them over, so a fit without
  * this call has none). Row i: r = mult * f(T(theta[col])), T = identity (0), ln (1) or log10
  * (2) of the fitted parameter col (an index into theta_idx), f(u) = (u - hi) / scale above hi,
- * (u - lo) / scale below lo and 0 in between (inclusive). lo = hi gives a Normal prior,
- * scale = 0 a hard box (trial points outside are rejected). The rows follow the data rows in
- * the residual vector and count towards m >= n. n = 0 clears. Returns 0, -1 out of memory. */
+ * (u - lo) / scale below lo and 0 in between (inclusive). lo = hi gives a Normal prior. The
+ * rows follow the data rows in the residual vector and count towards m >= n. scale = 0 is a
+ * hard box: no row, but bounds of lmder_bc on the fitted value (on ln theta if log-fitted),
+ * which every trial point stays within. n = 0 clears. Returns 0, -1 out of memory. */
 MXN_API int mxn_fit_set_priors(int n, int *col, int *transform, double *lo, double *hi, double *scale,
                                double *mult) {
     return jacobian_set_priors(n, col, transform, lo, hi, scale, mult);
@@ -398,9 +438,11 @@ MXN_API int mxn_fit_set_priors(int n, int *col, int *transform, double *lo, doub
 
 /* Arguments as jacobian_init (fit_experiments.h): returns 0, -1 out of memory, -2 a fitted
  * parameter is non-finite, a log parameter isn't positive or a start lies outside the support
- * of a prior, -3 inconsistent experiments, -4 a fitted parameter is overridden, -5 derived
+ * of a prior or a hard box (or a box is empty), -3 inconsistent experiments, -4 a fitted parameter is overridden, -5 derived
  * targets without derived functions, -6 a bad theta index, -7 fewer residuals than fitted
- * parameters, -8 an invalid prior table. */
+ * parameters, -8 an invalid prior table. solver_id: 0 RADAU5, 1 DOP853, 2 DOPRI5, 3 LSODA,
+ * 4 CVODE BDF, 5 CVODE Adams; with 4 and 5 the Jacobians' sensitivities come from CVODES'
+ * corrector (augmented as their RHS), with the others from the augmented system. */
 MXN_API int mxn_fit_init(int n_y, double *y0, int n_pars, double *pars, int n_theta, int *theta_idx,
                          int *log_flags, int n_targets, int *target_kind, int *target_index,
                          double *target_scale, int n_ovr, int *ovr_idx, int n_exp, int *exp_kind,
@@ -413,7 +455,7 @@ MXN_API int mxn_fit_init(int n_y, double *y0, int n_pars, double *pars, int n_th
                          n_derived, solver_id, rtol, atol, ss_tol, ss_t_max, -1.0, 0);
 }
 
-/* Runs lmder for at most maxfev residual evaluations. Returns MINPACK's info: 1-4 converged,
+/* Runs lmder_bc (lmder without hard boxes) for at most maxfev residual evaluations. Returns MINPACK's info: 1-4 converged,
  * 5 out of evaluations (call again to continue), -3 cancelled (mxn_fit_set_cancel_fn), others
  * failed. */
 MXN_API int mxn_fit_chunk(int maxfev) { return jacobian_chunk(maxfev); }
@@ -424,7 +466,7 @@ MXN_API void mxn_fit_params(double *out) { jacobian_get_params(out); }
 /* Model values at the data points (n_targets * n_points, NaN for failed experiments). */
 MXN_API int mxn_fit_predictions(double *out) { return jacobian_get_predictions(out); }
 /* Residual Jacobian at the current parameters, column-major (n_targets * n_points + n_priors,
- * n_theta; the prior rows last), with respect to the natural logarithm of log-fitted
+ * n_theta; the prior rows last, hard boxes have none), with respect to the natural logarithm of log-fitted
  * parameters. */
 MXN_API int mxn_fit_jacobian(double *out) { return jacobian_get_jacobian(out); }
 MXN_API void mxn_fit_free(void) { jacobian_free(); }

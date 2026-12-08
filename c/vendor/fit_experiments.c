@@ -27,6 +27,15 @@ extern int run_dopri5(int n, double t_start, double t_end, double *y, double *rp
 extern int run_lsoda(int n, double t_start, double t_end, double *y, double *rpar,
                        double rtol, double atol, double h_init, int nmax);
 extern void eval_rhs(int n, double t, double *y, double *dydt, double *pars);
+/* cvodes_wrapper.c */
+extern int run_cvode(int n, double t_start, double t_end, double *y, double *rpar, double rtol,
+                     double atol, double h_init, int nmax, int adams);
+extern int run_cvode_sens(int n_y, int n_s, ModelFn f, ModelFn jac, ModelFn aug, int ism,
+                          int adams, double t_start, double t_end, double *y_aug, double *rpar,
+                          double rtol, double atol, double h_init, int nmax, double *stats);
+/* The sensitivity corrector of SOLVER_CVODE_*'s augmented walks: CVS_STAGGERED (2) of
+ * cvodes_wrapper.h. */
+#define FIT_CVODE_ISM 2
 
 DerivedFn g_derived_fn = NULL;
 DerivedFn g_derived_grad_fn = NULL;
@@ -224,6 +233,15 @@ int exp_integrate(const ExpProblem *P, ModelFn fn, int n, double t0, double t1, 
       return run_dopri5(n, t0, t1, y, pars, P->rtol, P->atol, 0.0, 500000);
     case SOLVER_LSODA:
       return run_lsoda(n, t0, t1, y, pars, P->rtol, P->atol, 0.0, 500000);
+    case SOLVER_CVODE_BDF:
+    case SOLVER_CVODE_ADAMS: {
+      const int adams = P->solver_id == SOLVER_CVODE_ADAMS;
+      if (P->plain_fn && P->n_y > 0 && n > P->n_y && n % P->n_y == 0) {
+        return run_cvode_sens(P->n_y, n / P->n_y - 1, P->plain_fn, NULL, fn, FIT_CVODE_ISM, adams,
+                              t0, t1, y, pars, P->rtol, P->atol, 0.0, 500000, NULL);
+      }
+      return run_cvode(n, t0, t1, y, pars, P->rtol, P->atol, 0.0, 500000, adams);
+    }
     default:
       return run_radau5_fit(n, t0, t1, y, pars, P->rtol, P->atol, 0.0, 500000);
   }

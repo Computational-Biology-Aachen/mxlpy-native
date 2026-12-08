@@ -44,8 +44,8 @@
 #include "f2c.h"
 #include "lsoda.h"
 #include "nordsieck_tape.h"
-#include "sundials/src/cvode/cvode_impl.h"
-#include <cvode/cvode.h>
+#include "sundials/src/cvodes/cvodes_impl.h"
+#include <cvodes/cvodes.h>
 #include <math.h>
 #include <nvector/nvector_serial.h>
 #include <sunlinsol/sunlinsol_dense.h>
@@ -54,7 +54,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* sundials/src/cvode/cvode.c (mxl-solvers patch) */
+/* sundials/src/cvodes/cvodes.c (mxl-solvers patch) */
 int CVodeSetNordsieckTape(void *cvode_mem, const NtHooks *hooks);
 
 typedef void (*DaModelFn)(int, double, double *, double *, double *);

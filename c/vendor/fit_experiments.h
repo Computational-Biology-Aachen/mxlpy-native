@@ -27,7 +27,17 @@ extern DerivedFn g_derived_grad_fn;
 /* Exported from radau5_wrapper.c. */
 extern ModelFn get_model_fn(void);
 
-enum { SOLVER_RADAU5 = 0, SOLVER_DOP853 = 1, SOLVER_DOPRI5 = 2, SOLVER_LSODA = 3 };
+/* SOLVER_CVODE_*: CVODES (cvodes_wrapper.c), BDF or Adams-Moulton. An augmented walk
+ * (n = n_y (1 + n_s)) with it integrates the sensitivities with CVODES' own corrector
+ * (run_cvode_sens), the augmented RHS as its sensitivity RHS, if plain_fn is set. */
+enum {
+  SOLVER_RADAU5 = 0,
+  SOLVER_DOP853 = 1,
+  SOLVER_DOPRI5 = 2,
+  SOLVER_LSODA = 3,
+  SOLVER_CVODE_BDF = 4,
+  SOLVER_CVODE_ADAMS = 5
+};
 
 #define TARGET_STATE 0
 #define TARGET_DERIVED 1
@@ -77,6 +87,9 @@ typedef struct {
   double *data_y;
 
   int solver_id;
+  /* The states' RHS for SOLVER_CVODE_*'s sensitivity solves (NULL: an augmented walk
+   * integrates the augmented system as it is). Set by the caller after exp_problem_init. */
+  ModelFn plain_fn;
   double rtol, atol;
   double ss_tol;   /* steady state: ||f|| / max(||y||, 1) below this */
   double ss_t_max; /* steady state: give up past this time */

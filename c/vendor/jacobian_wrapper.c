@@ -50,11 +50,14 @@
  *
  *   - Priors (jacobian_set_priors) are extra residual rows after the data
  *     rows, one per prior: r = mult * f(T(theta)), f zero inside [lo, hi]
- *     and (u - bound) / scale outside, so a Normal prior is lo = hi = loc
- *     and a hard box is scale = 0. A trial point where a row is infeasible
- *     (outside a hard box, theta <= 0 under a logarithm, non-finite) gets
- *     the whole residual vector set to one large value, which lmder always
- *     rejects, so its trust region shrinks back (see prior_rows).
+ *     and (u - bound) / scale outside, so a Normal prior is lo = hi = loc.
+ *     A hard box (scale = 0) is no row: jacobian_init turns it into bounds
+ *     on x (box_bounds), and lmder_bc (cminpack#211) keeps every trial point
+ *     inside them, a minimum outside the box ending on its edge. A trial
+ *     point where a remaining row is infeasible (theta <= 0 under a
+ *     logarithm, non-finite) gets the whole residual vector set to one large
+ *     value, which lmder always rejects, so its trust region shrinks back
+ *     (see prior_rows).
  *
  *   - lmder's own MINPACK `info` codes (0-8) mean exactly what lmdif's do
  *     (same underlying convergence tests) — fitWorker.ts's existing
@@ -136,8 +139,9 @@ static PriorTable g_pending_priors = {0};
  * Row i is r_i = mult[i] * f(T(theta[col[i]])), with T given by transform[i]
  * (0 identity, 1 ln, 2 log10) and
  *   f(u) = (u - hi) / scale above hi, (u - lo) / scale below lo, 0 between
- * (bounds inclusive). scale = 0 makes [lo, hi] a hard box: a trial point
- * outside it is infeasible. lo = hi = loc gives a Normal prior. n = 0 clears
+ * (bounds inclusive). scale = 0 makes [lo, hi] a hard box: no residual row,
+ * but bounds on x for lmder_bc (see box_bounds), so the fit never leaves it.
+ * lo = hi = loc gives a Normal prior. n = 0 clears
  * the table. The table is checked by jacobian_init (-8). Returns 0, or -1 on
  * allocation failure (the table is cleared then).
  */
@@ -216,7 +220,10 @@ typedef struct {
   int progress_interval;
   int chunk_nfev;
 
-  PriorTable priors; /* rows after the data rows, see jacobian_set_priors */
+  PriorTable priors; /* rows after the data rows, see jacobian_set_priors; no hard boxes */
+  /* lmder_bc's bounds on x (length n_theta, -inf / +inf where unbounded), from the hard
+   * boxes of the prior table; NULL without any (then lmder_bc is lmder). */
+  double *lb, *ub;
   /* The value of every residual at an infeasible trial point: at least 1e3
    * times the largest residual of any finite evaluation, the penalty rows of
    * failed solves left out (so lmder's actred test always rejects it), 1e5 at
@@ -234,6 +241,8 @@ static void jacobian_session_free(JacobianSession *s) {
   free(s->theta_idx);
   free(s->log_flags);
   free(s->x);
+  free(s->lb);
+  free(s->ub);
   prior_table_free(&s->priors);
   free(s);
 }
@@ -305,6 +314,76 @@ static int prior_rows(const JacobianSession *s, const double *x, double *fvec, d
     if (fjac) fjac[(size_t)(m_data + i) + (size_t)s->priors.col[i] * (size_t)ldfjac] = dr;
   }
   return 1;
+}
+
+/* The interval of x[col] where u = T(theta) lies in [lo, hi], theta = exp(x) for a
+ * log-fitted column: a hard box of the prior table as bounds for lmder_bc. Applied to the
+ * log-space x directly where T is a logarithm (no exp / log round trip). An empty
+ * interval (a box on theta <= 0 for a log-fitted column) comes back with lo > hi. */
+static void box_interval(int transform, int log_fitted, double lo, double hi, double *xl, double *xh) {
+  static const double LN10 = 2.302585092994045684;
+  if (log_fitted) {
+    if (transform == PRIOR_LN) {
+      *xl = lo;
+      *xh = hi;
+    } else if (transform == PRIOR_LOG10) {
+      *xl = lo * LN10;
+      *xh = hi * LN10;
+    } else { /* theta = exp(x) > 0: a bound at or below 0 is no bound */
+      *xl = lo > 0.0 ? log(lo) : -HUGE_VAL;
+      *xh = hi > 0.0 ? log(hi) : -HUGE_VAL; /* hi <= 0: empty */
+      if (!(hi > 0.0)) *xl = HUGE_VAL;
+    }
+  } else if (transform == PRIOR_ID) {
+    *xl = lo;
+    *xh = hi;
+  } else {
+    /* theta = e^u or 10^u > 0: a lower bound that underflows to 0 becomes the
+     * smallest positive double, since the logarithm needs theta > 0 */
+    *xl = transform == PRIOR_LN ? exp(lo) : pow(10.0, lo);
+    *xh = transform == PRIOR_LN ? exp(hi) : pow(10.0, hi);
+    if (!(*xl > 0.0)) *xl = nextafter(0.0, 1.0);
+  }
+}
+
+/* Moves the hard boxes (scale = 0) out of s->priors into s->lb / s->ub (the
+ * intersection where a column has several). Returns 0, -1 on allocation
+ * failure, -2 if some box is empty (no feasible point: init's start check). */
+static int box_bounds(JacobianSession *s) {
+  PriorTable *t = &s->priors;
+  int kept = 0, boxes = 0;
+  for (int i = 0; i < t->n; i++) boxes += t->scale[i] == 0.0;
+  if (boxes == 0) return 0;
+  const size_t nn = (size_t)(s->n_theta > 0 ? s->n_theta : 1) * sizeof(double);
+  s->lb = (double *)malloc(nn);
+  s->ub = (double *)malloc(nn);
+  if (!s->lb || !s->ub) return -1;
+  for (int j = 0; j < s->n_theta; j++) {
+    s->lb[j] = -HUGE_VAL;
+    s->ub[j] = HUGE_VAL;
+  }
+  for (int i = 0; i < t->n; i++) {
+    if (t->scale[i] != 0.0) {
+      t->col[kept] = t->col[i];
+      t->transform[kept] = t->transform[i];
+      t->lo[kept] = t->lo[i];
+      t->hi[kept] = t->hi[i];
+      t->scale[kept] = t->scale[i];
+      t->mult[kept] = t->mult[i];
+      kept++;
+      continue;
+    }
+    const int col = t->col[i];
+    double xl, xh;
+    box_interval(t->transform[i], s->log_flags[col], t->lo[i], t->hi[i], &xl, &xh);
+    if (xl > s->lb[col]) s->lb[col] = xl;
+    if (xh < s->ub[col]) s->ub[col] = xh;
+  }
+  t->n = kept;
+  for (int j = 0; j < s->n_theta; j++) {
+    if (!(s->lb[j] <= s->ub[j])) return -2;
+  }
+  return 0;
 }
 
 void jacobian_free(void) {
@@ -533,7 +612,8 @@ static int jacobian_fcn(void *p, int m, int n, const double *x, double *fvec,
  * range or a repeated one, -7 if there are fewer residuals (data rows plus
  * prior rows) than fitted parameters, -8 if the prior table of
  * jacobian_set_priors is invalid. -2 also covers a start outside the support
- * of a prior (see prior_row). The pending prior table is taken over on every
+ * of a prior (see prior_row) or outside a hard box, and an empty box. Hard
+ * boxes are bounds, not rows, so they don't count towards -7. The pending prior table is taken over on every
  * path, so it never carries over to a later init.
  */
 int jacobian_init(int n_y, double *y0, int n_pars, double *pars, int n_theta,
@@ -570,6 +650,8 @@ int jacobian_init(int n_y, double *y0, int n_pars, double *pars, int n_theta,
     free(s);
     return rc;
   }
+  /* SOLVER_CVODE_*: sensitivities by CVODES' corrector, g_aug_fn as their RHS */
+  s->P.plain_fn = g_plain_fn;
   rc = exp_check_fit_idx(&s->P, n_theta, theta_idx);
   if (rc == 0 && prior_table_check(&s->priors, n_theta) != 0) rc = -8;
   if (rc == 0 && session_m(s) < n_theta) rc = -7; /* lmder needs m >= n */
@@ -614,6 +696,22 @@ int jacobian_init(int n_y, double *y0, int n_pars, double *pars, int n_theta,
       s->x[i] = log(v);
     } else {
       s->x[i] = v;
+    }
+  }
+  rc = box_bounds(s);
+  if (rc != 0) {
+    jacobian_session_free(s);
+    return rc;
+  }
+  if (session_m(s) < n_theta) { /* the boxes were rows before box_bounds */
+    jacobian_session_free(s);
+    return -7;
+  }
+  /* A start outside a box: lmder_bc would return 0 without a step. */
+  for (int i = 0; s->lb && i < n_theta; i++) {
+    if (!(s->lb[i] <= s->x[i] && s->x[i] <= s->ub[i])) {
+      jacobian_session_free(s);
+      return -2;
     }
   }
   if (!prior_rows(s, s->x, NULL, NULL, 0)) {
@@ -680,11 +778,13 @@ int jacobian_chunk(int maxfev) {
   double *wa4 = (double *)malloc(mm * sizeof(double));
   int *ipvt = (int *)malloc(nn * sizeof(int));
   double *xPrev = (double *)malloc(nn * sizeof(double));
+  double *wab = s->lb ? (double *)malloc(3 * nn * sizeof(double)) : NULL; /* lmder_bc's 3n */
 
-  if (!fvec || !fjac || !diag || !qtf || !wa1 || !wa2 || !wa3 || !wa4 || !ipvt || !xPrev) {
+  if (!fvec || !fjac || !diag || !qtf || !wa1 || !wa2 || !wa3 || !wa4 || !ipvt || !xPrev ||
+      (s->lb && !wab)) {
     free(fvec); free(fjac); free(diag); free(qtf);
     free(wa1); free(wa2); free(wa3); free(wa4);
-    free(ipvt); free(xPrev);
+    free(ipvt); free(xPrev); free(wab);
     return -1;
   }
 
@@ -731,9 +831,10 @@ int jacobian_chunk(int maxfev) {
   for (int attempt = 0; attempt < 5 && budgetLeft > 0; attempt++) {
     memcpy(xPrev, s->x, (size_t)n * sizeof(double));
     int nfev = 0, njev = 0;
-    info = lmder(jacobian_fcn, NULL, m, n, s->x, fvec, fjac, m, ftol, xtol, gtol,
-                 budgetLeft, diag, mode, factor, 0 /* nprint */, &nfev, &njev,
-                 ipvt, qtf, wa1, wa2, wa3, wa4);
+    /* lmder itself without bounds (lb = ub = NULL) */
+    info = lmder_bc(jacobian_fcn, NULL, m, n, s->x, s->lb, s->ub, fvec, fjac, m, ftol, xtol,
+                    gtol, budgetLeft, diag, mode, factor, 0 /* nprint */, &nfev, &njev, ipvt,
+                    qtf, wa1, wa2, wa3, wa4, wab);
     totalNfev += nfev;
     budgetLeft -= nfev;
     if (info == 5) break;
@@ -762,6 +863,7 @@ int jacobian_chunk(int maxfev) {
   }
 
   free(xPrev);
+  free(wab);
   free(fvec); free(fjac); free(diag); free(qtf);
   free(wa1); free(wa2); free(wa3); free(wa4);
   free(ipvt);

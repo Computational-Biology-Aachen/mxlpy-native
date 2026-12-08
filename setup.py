@@ -105,6 +105,8 @@ vendored = [
     # Levenberg-Marquardt fits with forward sensitivities (cminpack lmder)
     "radau5_wrapper.c",
     "solver_common.c",
+    # CVODES drivers: forward sensitivities (mxn_cvode_sens) and the fit loop's CVODE ids
+    "cvodes_wrapper.c",
     "fit_experiments.c",
     "jacobian_wrapper.c",
     # Adjoint gradients: continuous (adjoint_wrapper.c) and discrete (discrete_adjoint.c)
@@ -112,7 +114,7 @@ vendored = [
     "discrete_adjoint.c",
     *(f"minpack/{f}.c" for f in ("lmder", "dpmpar", "enorm", "lmpar", "qrfac", "qrsolv")),
 ]
-# mxl-solvers vendors only the SUNDIALS files CVODE needs, so all of them are built.
+# mxl-solvers vendors only the SUNDIALS files CVODES needs, so all of them are built.
 sundials = sorted(p.as_posix() for p in Path("c/vendor/sundials/src").rglob("*.c"))
 setup(
     ext_modules=[
