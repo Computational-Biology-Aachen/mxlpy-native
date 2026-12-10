@@ -223,3 +223,74 @@ def test_conflicting_prior_moves_the_optimum_and_does_not_carry_over() -> None:
         assert out[0] == pytest.approx(0.7, rel=1e-8)
     finally:
         lib.mxn_fit_free()
+
+
+@_MODEL_FN
+def _nan_model(n: int, t: float, y: _DP, dydt: _DP, pars: _DP) -> None:  # noqa: ARG001
+    dydt[0] = math.nan
+
+
+def test_failing_start_is_an_error_naming_the_experiment() -> None:
+    # A start whose evaluation fails has no accepted point to fall back on: -9, not a
+    # penalty residual (failed evaluations later in the fit are rejected steps).
+    lib = mxlpy_native.load()
+    _setup(lib)
+    lib.mxn_fit_set_fns(
+        ct.cast(_nan_model, ct.c_void_p), ct.cast(_nan_model, ct.c_void_p), None, None
+    )
+    rc = lib.mxn_fit_init(
+        1, _doubles(2.0), 1, _doubles(1.0), 1, _ints(0), _ints(0),
+        1, _ints(0), _ints(0), _doubles(1.0),
+        0, _ints(), 1, _ints(_TIME_COURSE),
+        _ints(1), _ints(1), 1, _doubles(1.0), _doubles(),
+        1, _doubles(1.0), _doubles(1.0), 0, _RADAU5, 1e-8, 1e-10, 1e-10, 1e6,
+    )  # fmt: skip
+    assert rc == -9
+    assert lib.mxn_fit_failed_experiment() == 0
+    lib.mxn_fit_free()
+
+
+def test_fit_init_tree_fits_a_from_continuation() -> None:
+    # One op tree, two nodes: x = 2 decays to t = 1 (data at 1), then a `from`
+    # continuation integrates one more unit (data at 1 + 1). k is fitted once over both.
+    lib = mxlpy_native.load()
+    lib.mxn_model_add.argtypes = [ct.c_int, ct.c_int, ct.c_ssize_t, ct.c_ssize_t, ct.c_int,
+        ct.c_void_p, ct.c_ssize_t, ct.c_ssize_t, ct.c_int, ct.c_void_p, ct.c_int, ct.c_void_p,
+        ct.c_void_p, ct.c_int, ct.c_ssize_t, ct.c_ssize_t]  # fmt: skip
+    plain = ct.cast(_decay, ct.c_void_p).value
+    aug = ct.cast(_decay_aug, ct.c_void_p).value
+    h = lib.mxn_model_add(1, 1, plain, 0, 1, _ints(0), aug, 0, 0, None, 0, None, None, 0, 0, 0)
+    assert h >= 0
+    k_true = 0.7
+    # ops: RESTART, INTEGRATE(1; [1]), EMIT | RESTART, INTEGRATE(1; [1]), EMIT
+    op_code = _ints(1, 2, 6, 1, 2, 6)
+    op_iarg = _ints(0, 0, 1, 1, 1, 2)
+    op_darg = _ints(0, 0, 2, 3, 3, 5)
+    iargs = _ints(1, 1)
+    dargs = _doubles(1.0, 1.0, math.nan, 1.0, 1.0, math.nan)
+    data = _doubles(2 * math.exp(-k_true), 2 * math.exp(-2 * k_true))
+    d = ct.c_double
+    i, p = ct.c_int, ct.c_void_p
+    lib.mxn_fit_init_tree.argtypes = [i, p, i, *[p] * 4, i, *[p] * 3, i, p, i, *[p] * 3, i,
+        *[p] * 3, i, *[p] * 5, i, p, i, d, d]  # fmt: skip
+    rc = lib.mxn_fit_init_tree(
+        1, _ints(h), 2, _ints(-1, 0), _ints(0, 0), _ints(0, 3), _ints(3, 3),
+        6, op_code, op_iarg, op_darg, 2, iargs, 6, dargs,
+        _doubles(2.0), _doubles(0.2), 1, _doubles(0.2), _ints(0), _ints(1),
+        1, _ints(0), _ints(0), _doubles(1.0), _ints(0, 1), _ints(1, 1), 2, data,
+        _RADAU5, 1e-10, 1e-12,
+    )  # fmt: skip
+    try:
+        assert rc == 0
+        info = 5
+        for _ in range(20):
+            info = lib.mxn_fit_chunk(50)
+            if info != 5:
+                break
+        assert 1 <= info <= 4
+        out = _doubles(0.0)
+        lib.mxn_fit_params(out)
+        assert out[0] == pytest.approx(k_true, rel=1e-7)
+    finally:
+        lib.mxn_fit_free()
+        lib.mxn_model_remove(h)

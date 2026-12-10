@@ -8,6 +8,7 @@
 #include "f2c.h"
 #include "finite_jacobian.h"
 #include "lsoda.h"
+#include "op_tree.h"
 #include <cvodes/cvodes.h>
 #include <nvector/nvector_serial.h>
 #include <sunlinsol/sunlinsol_dense.h>
@@ -27,7 +28,7 @@
 
 /* Bump whenever an exported signature or its meaning changes, together with ABI_VERSION
  * in mxlpy_native/__init__.py and the version MxlPy's Native integrator expects. */
-#define MXN_ABI_VERSION 8
+#define MXN_ABI_VERSION 9
 MXN_API int mxn_abi_version(void) { return MXN_ABI_VERSION; }
 
 extern int radau5_(integer *n, U_fp fcn, doublereal *x, doublereal *y, doublereal *xend, doublereal *h,
@@ -407,6 +408,15 @@ void jacobian_get_params(double *out);
 int jacobian_get_predictions(double *out);
 int jacobian_get_jacobian(double *out);
 void jacobian_free(void);
+int jacobian_failed_experiment(void);
+int jacobian_init_tree(int n_handles, int *handles, int n_nodes, int *parent, int *node_model,
+                       int *op_start, int *op_count, int n_ops, int *op_code, int *op_iarg,
+                       int *op_darg, int n_iargs, int *iargs, int n_dargs, double *dargs,
+                       double *root_x, double *root_p, int n_theta, double *theta0,
+                       int *theta_idx, int *log_flags, int n_targets, int *target_kind,
+                       int *target_index, double *target_scale, int *obs_off, int *obs_n,
+                       int n_points, double *data_y, int solver_id, double rtol, double atol,
+                       double target_residual_norm, int progress_interval);
 
 /* plain: the model (n_y outputs); augmented: states then sensitivities, parameter-major
  * (n_y * (1 + n_theta) outputs); derived / derived_grad: derived targets and their gradients
@@ -440,7 +450,8 @@ MXN_API int mxn_fit_set_priors(int n, int *col, int *transform, double *lo, doub
  * parameter is non-finite, a log parameter isn't positive or a start lies outside the support
  * of a prior or a hard box (or a box is empty), -3 inconsistent experiments, -4 a fitted parameter is overridden, -5 derived
  * targets without derived functions, -6 a bad theta index, -7 fewer residuals than fitted
- * parameters, -8 an invalid prior table. solver_id: 0 RADAU5, 1 DOP853, 2 DOPRI5, 3 LSODA,
+ * parameters, -8 an invalid prior table, -9 the start's evaluation fails (a failed solve or a
+ * non-finite model value; mxn_fit_failed_experiment names the experiment). solver_id: 0 RADAU5, 1 DOP853, 2 DOPRI5, 3 LSODA,
  * 4 CVODE BDF, 5 CVODE Adams; with 4 and 5 the Jacobians' sensitivities come from CVODES'
  * corrector (augmented as their RHS), with the others from the augmented system. */
 MXN_API int mxn_fit_init(int n_y, double *y0, int n_pars, double *pars, int n_theta, int *theta_idx,
@@ -455,13 +466,39 @@ MXN_API int mxn_fit_init(int n_y, double *y0, int n_pars, double *pars, int n_th
                          n_derived, solver_id, rtol, atol, ss_tol, ss_t_max, -1.0, 0);
 }
 
+/* mxn_fit_init for op-tree experiments (jacobian_init_tree, fit_tree.h): fit conditions as
+ * one scenario tree over model handles (mxn_model_add), shared `from` prefixes run once per
+ * evaluation. theta0 holds the start of the n_theta fitted values, theta_idx[model * n_theta
+ * + r] their index in each model's parameters (-1: none), target_index[model * n_targets +
+ * t] each target's state or derived output (-1: none); observations per node (obs_off /
+ * obs_n, data_y target-major per node). Returns 0, -1 out of memory, -2 / -7 / -8 / -9 as
+ * mxn_fit_init, -3 inconsistent, -5 derived targets of a model without derived functions.
+ * mxn_fit_params then writes the n_theta fitted values. */
+MXN_API int mxn_fit_init_tree(int n_handles, int *handles, int n_nodes, int *parent, int *node_model,
+                              int *op_start, int *op_count, int n_ops, int *op_code, int *op_iarg,
+                              int *op_darg, int n_iargs, int *iargs, int n_dargs, double *dargs,
+                              double *root_x, double *root_p, int n_theta, double *theta0,
+                              int *theta_idx, int *log_flags, int n_targets, int *target_kind,
+                              int *target_index, double *target_scale, int *obs_off, int *obs_n,
+                              int n_points, double *data_y, int solver_id, double rtol, double atol) {
+    return jacobian_init_tree(n_handles, handles, n_nodes, parent, node_model, op_start, op_count,
+                              n_ops, op_code, op_iarg, op_darg, n_iargs, iargs, n_dargs, dargs, root_x,
+                              root_p, n_theta, theta0, theta_idx, log_flags, n_targets, target_kind,
+                              target_index, target_scale, obs_off, obs_n, n_points, data_y, solver_id,
+                              rtol, atol, -1.0, 0);
+}
+
 /* Runs lmder_bc (lmder without hard boxes) for at most maxfev residual evaluations. Returns MINPACK's info: 1-4 converged,
- * 5 out of evaluations (call again to continue), -3 cancelled (mxn_fit_set_cancel_fn), others
- * failed. */
+ * 5 out of evaluations (call again to continue), -3 cancelled (mxn_fit_set_cancel_fn), -4 too
+ * many failed evaluations in a row (each is a rejected step; mxn_fit_failed_experiment names
+ * the last failed experiment), others failed. */
 MXN_API int mxn_fit_chunk(int maxfev) { return jacobian_chunk(maxfev); }
+/* The experiment (op-tree fits: node) whose evaluation failed last, -1 if none. */
+MXN_API int mxn_fit_failed_experiment(void) { return jacobian_failed_experiment(); }
 MXN_API int mxn_fit_nfev(void) { return jacobian_get_nfev(); }
 MXN_API double mxn_fit_residual_norm(void) { return jacobian_get_residual_norm(); }
-/* All n_pars parameters, with the fitted ones at their current values. */
+/* All n_pars parameters, with the fitted ones at their current values (op-tree fits: the
+ * n_theta fitted values). */
 MXN_API void mxn_fit_params(double *out) { jacobian_get_params(out); }
 /* Model values at the data points (n_targets * n_points, NaN for failed experiments). */
 MXN_API int mxn_fit_predictions(double *out) { return jacobian_get_predictions(out); }
@@ -470,6 +507,50 @@ MXN_API int mxn_fit_predictions(double *out) { return jacobian_get_predictions(o
  * parameters. */
 MXN_API int mxn_fit_jacobian(double *out) { return jacobian_get_jacobian(out); }
 MXN_API void mxn_fit_free(void) { jacobian_free(); }
+
+/* ------------------------------------------------------------------ */
+/* Op trees (op_tree.h, MxlPy #296)                                    */
+/* ------------------------------------------------------------------ */
+/* A compiled model structure, registered once: rhs / jac / augmented RHSs as for mxn_cvode_sens
+ * (aug_direct: parameter-major sensitivities of the dir_par parameters; aug_general: the
+ * general layout, 0 if unused), link: n_link conservation rows of n_y (steady-state IFT), fns
+ * / grads: SET's value functions and their gradients [d/dx, d/dp] per output (grads may be
+ * NULL), derived / derived_grad: the fit targets' derived values. Returns the handle (>= 0),
+ * -1 out of memory, -2 invalid. */
+MXN_API int mxn_model_add(int n_y, int n_pars, intptr_t rhs, intptr_t jac, int n_dir_p, int *dir_par,
+                          intptr_t aug_direct, intptr_t aug_general, int n_link, double *link, int n_fns,
+                          intptr_t *fns, intptr_t *grads, int n_derived, intptr_t derived,
+                          intptr_t derived_grad) {
+    return ot_model_add(n_y, n_pars, rhs, jac, n_dir_p, dir_par, aug_direct, aug_general, n_link, link,
+                        n_fns, fns, grads, n_derived, derived, derived_grad);
+}
+MXN_API int mxn_model_remove(int handle) { return ot_model_remove(handle); }
+MXN_API void mxn_model_clear(void) { ot_model_clear(); }
+
+/* Runs one scenario tree (ot_run_tree): 0, or an OT_* failure of the whole tree (-101 out of
+ * memory, -102 a bad tree, -103 unsupported); per-node failures are in mxn_tree_status. */
+MXN_API int mxn_run_tree(int n_handles, int *handles, int n_nodes, int *parent, int *node_model, int *flags,
+                         int *op_start, int *op_count, int n_ops, int *op_code, int *op_flags, int *op_tau,
+                         int *op_iarg, int *op_darg, int n_iargs, int *iargs, int n_dargs, double *dargs,
+                         double *root_x, double *root_p, double *root_S, double *root_P,
+                         double *root_offset, int solver_id, double rtol, double atol, int nmax,
+                         int n_wrt) {
+    return ot_run_tree(n_handles, handles, n_nodes, parent, node_model, flags, op_start, op_count, n_ops,
+                       op_code, op_flags, op_tau, op_iarg, op_darg, n_iargs, iargs, n_dargs, dargs, root_x,
+                       root_p, root_S, root_P, root_offset, solver_id, rtol, atol, nmax, n_wrt);
+}
+MXN_API int mxn_tree_rows(void) { return ot_result_rows(); }
+MXN_API int mxn_tree_x_len(void) { return ot_result_x_len(); }
+MXN_API int mxn_tree_p_len(void) { return ot_result_p_len(); }
+MXN_API void mxn_tree_get_rows(int *node, int *op, double *t_out, double *t_local, double *x, double *p,
+                               double *S, double *P) {
+    ot_result_get_rows(node, op, t_out, t_local, x, p, S, P);
+}
+MXN_API void mxn_tree_status(int *status) { ot_result_get_status(status); }
+MXN_API int mxn_tree_checkpoint(int k, double *x, double *p, double *S, double *P, double *offset_clock) {
+    return ot_result_get_checkpoint(k, x, p, S, P, offset_clock);
+}
+MXN_API void mxn_tree_free(void) { ot_result_free(); }
 
 /* ------------------------------------------------------------------ */
 /* Adjoint gradients                                                   */

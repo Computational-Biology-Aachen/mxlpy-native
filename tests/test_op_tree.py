@@ -1,0 +1,341 @@
+# Copyright 2025 Marvin van Aalst, Anna Matuszyńska
+
+"""mxl-solvers' op-tree conformance vectors through the compiled binding (MxlPy #296).
+
+The vectors in tests/vendor/conformance are vendored from mxl-solvers (its
+scripts/vendor.sh); their models (decay, conserved, growth) are written out here as ctypes
+callbacks: a right-hand side, its Jacobian, the augmented sensitivity system and SET's
+value functions with their gradients [d/dx, d/dp] per output.
+"""
+
+from __future__ import annotations
+
+import ctypes as ct
+import json
+import math
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+import pytest
+
+import mxlpy_native
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+VECTORS = sorted((Path(__file__).parent / "vendor" / "conformance").glob("*.json"))
+
+_DP = ct.POINTER(ct.c_double)
+_FN = ct.CFUNCTYPE(None, ct.c_int, ct.c_double, _DP, _DP, _DP)
+
+OT = {"set": 0, "restart": 1, "integrate": 2, "steady": 3, "push": 4, "pop": 5, "emit": 6,
+      "emit_state": 7, "discard": 8}  # fmt: skip
+OT_OK, OT_SKIPPED = 0, 1
+OT_NODE_RECORD, OT_NODE_CHECKPOINT = 1, 2
+
+Fn = "Callable[[int, float, Any, Any, Any], None]"
+
+
+@dataclass
+class Model:
+    variables: list[str]
+    parameters: list[str]
+    rhs: Callable[..., None]
+    jac: Callable[..., None] | None
+    # d(rhs)/dp per direction parameter index -> list over states of fn(y, p)
+    dfdp: dict[int, Callable[[Any, Any], list[float]]]
+    jac_rows: Callable[[Any], list[list[float]]]  # J[i][j] = df_i/dx_j
+    fns: dict[str, tuple[Callable[..., None], Callable[..., None]]]
+    link: list[float] = field(default_factory=list)
+
+
+def _decay() -> Model:
+    def rhs(n: int, t: float, y: Any, f: Any, p: Any) -> None:  # noqa: ARG001
+        f[0] = -p[0] * y[0]
+
+    def jac(n: int, t: float, y: Any, j: Any, p: Any) -> None:  # noqa: ARG001
+        j[0] = -p[0]
+
+    def value(expr: Callable[[Any, Any], float], grad: list[float]) -> tuple[Any, Any]:
+        def fn(n: int, t: float, y: Any, o: Any, p: Any) -> None:  # noqa: ARG001
+            o[0] = expr(y, p)
+
+        def g(n: int, t: float, y: Any, out: Any, p: Any) -> None:  # noqa: ARG001
+            for i, v in enumerate(grad):
+                out[i] = v
+
+        return fn, g
+
+    return Model(
+        ["x"],
+        ["k", "x0", "a"],
+        rhs,
+        jac,
+        {0: lambda y, p: [-y[0]]},  # noqa: ARG005
+        lambda p: [[-p[0]]],
+        {
+            "init": value(lambda y, p: p[1], [0, 0, 1, 0]),  # noqa: ARG005
+            "double_k": value(lambda y, p: 2 * p[0], [0, 2, 0, 0]),  # noqa: ARG005
+            "double_x": value(lambda y, p: 2 * y[0], [2, 0, 0, 0]),  # noqa: ARG005
+            "a_from_k": value(lambda y, p: 3 * p[0], [0, 3, 0, 0]),  # noqa: ARG005
+            "k_from_x": value(lambda y, p: y[0] / 4, [0.25, 0, 0, 0]),  # noqa: ARG005
+        },
+    )
+
+
+def _conserved() -> Model:
+    def rhs(n: int, t: float, y: Any, f: Any, p: Any) -> None:  # noqa: ARG001
+        v = p[0] * y[0] - p[1] * y[1]
+        f[0] = -v
+        f[1] = v
+
+    def jac(n: int, t: float, y: Any, j: Any, p: Any) -> None:  # noqa: ARG001
+        j[0], j[1], j[2], j[3] = -p[0], p[0], p[1], -p[1]
+
+    def init(n: int, t: float, y: Any, o: Any, p: Any) -> None:  # noqa: ARG001
+        o[0], o[1] = p[2], p[3]
+
+    def init_g(n: int, t: float, y: Any, out: Any, p: Any) -> None:  # noqa: ARG001
+        for i, v in enumerate([0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 1]):
+            out[i] = v
+
+    return Model(
+        ["A", "B"],
+        ["kf", "kr", "A0", "B0"],
+        rhs,
+        jac,
+        {0: lambda y, p: [-y[0], y[0]], 1: lambda y, p: [y[1], -y[1]]},  # noqa: ARG005
+        lambda p: [[-p[0], p[1]], [p[0], -p[1]]],
+        {"init": (init, init_g)},
+        link=[1.0, 1.0],
+    )
+
+
+def _growth() -> Model:
+    def rhs(n: int, t: float, y: Any, f: Any, p: Any) -> None:  # noqa: ARG001
+        f[0] = p[0]
+
+    return Model(["x"], ["r"], rhs, None, {0: lambda y, p: [1.0]}, lambda p: [[0.0]], {})  # noqa: ARG005
+
+
+MODELS = {"decay": _decay, "conserved": _conserved, "growth": _growth}
+
+
+def _augmented(m: Model, dir_par: list[int]) -> Callable[..., None]:
+    """Sensitivity RHS: direction j carries d/d(dir_par[j]) (S(0) = 0) or, past them, a
+    state-seeded direction (no parameter term)."""
+    n_y = len(m.variables)
+
+    def aug(n_total: int, t: float, z: Any, out: Any, p: Any) -> None:
+        m.rhs(n_y, t, z, out, p)
+        jrows = m.jac_rows(p)
+        for j in range(n_total // n_y - 1):
+            s = [z[n_y * (1 + j) + i] for i in range(n_y)]
+            extra = m.dfdp[dir_par[j]](z, p) if j < len(dir_par) and dir_par[j] in m.dfdp else None
+            for i in range(n_y):
+                v = sum(jrows[i][a] * s[a] for a in range(n_y))
+                if extra is not None:
+                    v += extra[i]
+                out[n_y * (1 + j) + i] = v
+
+    return aug
+
+
+def _ints(values: list[int]) -> ct.Array:
+    return (ct.c_int * max(len(values), 1))(*values)
+
+
+def _doubles(values: list[float]) -> ct.Array:
+    return (ct.c_double * max(len(values), 1))(*values)
+
+
+@dataclass
+class Wire:
+    parent: list[int] = field(default_factory=list)
+    flags: list[int] = field(default_factory=list)
+    op_start: list[int] = field(default_factory=list)
+    op_count: list[int] = field(default_factory=list)
+    op_code: list[int] = field(default_factory=list)
+    op_iarg: list[int] = field(default_factory=list)
+    op_darg: list[int] = field(default_factory=list)
+    iargs: list[int] = field(default_factory=list)
+    dargs: list[float] = field(default_factory=list)
+
+
+def _encode(vec: dict[str, Any], m: Model) -> Wire:
+    var = {n: i for i, n in enumerate(m.variables)}
+    par = {n: i for i, n in enumerate(m.parameters)}
+    fn_idx = {n: i for i, n in enumerate(m.fns)}
+    w = Wire()
+    for node in vec["nodes"]:
+        w.parent.append(node["parent"])
+        w.flags.append(
+            (OT_NODE_RECORD if node.get("record", True) else 0)
+            | (OT_NODE_CHECKPOINT if node.get("checkpoint", False) else 0)
+        )
+        w.op_start.append(len(w.op_code))
+        w.op_count.append(len(node["ops"]))
+        for op in node["ops"]:
+            kind = op["op"]
+            w.op_code.append(OT[kind])
+            w.op_iarg.append(len(w.iargs))
+            w.op_darg.append(len(w.dargs))
+            if kind == "set":
+                w.iargs += [fn_idx.get(op["pre"], -1), fn_idx.get(op["post"], -1)]
+                for key, table in (("pre_params", par), ("pre_variables", var)):
+                    w.iargs += [len(op[key]), *(table[n] for n in op[key])]
+                for key, table in (("params", par), ("variables", var)):
+                    w.iargs += [len(op[key]), *(table[n] for n in op[key])]
+                for key, table in (("post_params", par), ("post_variables", var)):
+                    w.iargs += [len(op[key]), *(table[n] for n in op[key])]
+                w.dargs += [*op["params"].values(), *op["variables"].values()]
+            elif kind == "integrate":
+                w.iargs.append(len(op["grid"]))
+                w.dargs += [op["t_end"], *op["grid"]]
+            elif kind == "steady":
+                w.iargs += [
+                    0 if op["criterion"] == "windows" else 1,
+                    int(op.get("rel_norm", 0)),
+                    0 if op["sens"] == "ift" else 1,
+                    int(op.get("rows", 1)),
+                    int(op.get("at_end", 0)),
+                ]
+                w.dargs += [op.get("tol", 1e-6), op.get("t_max", 0.0)]
+            elif kind == "emit":
+                shift = op.get("shift")
+                w.dargs.append(math.nan if shift is None else shift)
+    return w
+
+
+def _close(got: float, want: float, rtol: float, atol: float) -> bool:
+    return abs(got - want) <= rtol * abs(want) + atol
+
+
+def _run(vec: dict[str, Any], solver: int) -> None:  # noqa: C901, PLR0912, PLR0915
+    lib = mxlpy_native.load()
+    m = MODELS[vec["model"]]()
+    n_y, n_p = len(m.variables), len(m.parameters)
+    var = {n: i for i, n in enumerate(m.variables)}
+    par = {n: i for i, n in enumerate(m.parameters)}
+    wrt = [par[n] for n in vec["wrt"]]
+    dir_par = [par[n] for n in vec["directions"]]
+    n_wrt = len(wrt)
+    keep = []  # ctypes callbacks must outlive the run
+    rhs, aug = _FN(m.rhs), _FN(_augmented(m, dir_par))
+    jac = _FN(m.jac) if m.jac else None
+    fns = [_FN(f) for f, _ in m.fns.values()]
+    grads = [_FN(g) for _, g in m.fns.values()]
+    keep += [rhs, aug, jac, *fns, *grads]
+
+    def addr(f: Any) -> int:
+        return ct.cast(f, ct.c_void_p).value or 0
+
+    fn_arr = (ct.c_ssize_t * max(len(fns), 1))(*(addr(f) for f in fns))
+    grad_arr = (ct.c_ssize_t * max(len(grads), 1))(*(addr(g) for g in grads))
+    lib.mxn_model_add.restype = ct.c_int
+    lib.mxn_model_add.argtypes = [ct.c_int, ct.c_int, ct.c_ssize_t, ct.c_ssize_t, ct.c_int,
+        ct.c_void_p, ct.c_ssize_t, ct.c_ssize_t, ct.c_int, ct.c_void_p, ct.c_int, ct.c_void_p,
+        ct.c_void_p, ct.c_int, ct.c_ssize_t, ct.c_ssize_t]  # fmt: skip
+    handle = lib.mxn_model_add(
+        n_y, n_p, addr(rhs), addr(jac), len(dir_par), _ints(dir_par), addr(aug), addr(aug),
+        len(m.link) // n_y if m.link else 0, _doubles(m.link), len(fns), fn_arr, grad_arr,
+        0, 0, 0,
+    )  # fmt: skip
+    assert handle >= 0
+    try:
+        w = _encode(vec, m)
+        roots = vec["roots"]
+        root_x, root_p, root_dp, offs = [], [], [], []
+        for r in roots:
+            x = [0.0] * n_y
+            p = [0.0] * n_p
+            for k, v in r["x"].items():
+                x[var[k]] = v
+            for k, v in r["p"].items():
+                p[par[k]] = v
+            pp = [0.0] * (n_wrt * n_p)
+            for q, i in enumerate(wrt):
+                pp[q * n_p + i] = 1.0
+            root_x += x
+            root_p += p
+            root_dp += pp
+            offs.append(r.get("offset", 0.0))
+        n_nodes = len(w.parent)
+        lib.mxn_run_tree.argtypes = [ct.c_int, ct.c_void_p, ct.c_int, *[ct.c_void_p] * 5,
+            ct.c_int, *[ct.c_void_p] * 5, ct.c_int, ct.c_void_p, ct.c_int, *[ct.c_void_p] * 6,
+            ct.c_int, ct.c_double, ct.c_double, ct.c_int, ct.c_int]  # fmt: skip
+        rc = lib.mxn_run_tree(
+            1, _ints([handle]), n_nodes, _ints(w.parent), _ints([0] * n_nodes), _ints(w.flags),
+            _ints(w.op_start), _ints(w.op_count), len(w.op_code), _ints(w.op_code), None, None,
+            _ints(w.op_iarg), _ints(w.op_darg), len(w.iargs), _ints(w.iargs), len(w.dargs),
+            _doubles(w.dargs), _doubles(root_x), _doubles(root_p),
+            _doubles([0.0] * (n_wrt * len(root_x))), _doubles(root_dp), _doubles(offs), solver,
+            vec["solver_rtol"], vec["solver_atol"], 0, n_wrt,
+        )  # fmt: skip
+        assert rc == 0
+        exp = vec["expected"]
+        rtol, atol = vec["rtol"], vec["atol"]
+        status = (ct.c_int * n_nodes)()
+        lib.mxn_tree_status(status)
+        for k, s in enumerate(exp["status"]):
+            want_ok = {"ok": status[k] == OT_OK, "skipped": status[k] == OT_SKIPPED}
+            assert want_ok.get(s, status[k] < 0), f"node {k}: status {status[k]}, expected {s}"
+        n_rows = lib.mxn_tree_rows()
+        assert n_rows == len(exp["rows"])
+        node = (ct.c_int * max(n_rows, 1))()
+        t_out = (ct.c_double * max(n_rows, 1))()
+        x_all = (ct.c_double * max(n_rows * n_y, 1))()
+        s_all = (ct.c_double * max(n_rows * n_y * n_wrt, 1))()
+        lib.mxn_tree_get_rows(node, None, t_out, None, x_all, None, s_all if n_wrt else None, None)
+        for r, row in enumerate(exp["rows"]):
+            assert node[r] == row["node"]
+            assert _close(t_out[r], row["t"], 1e-12, 1e-12)
+            for k, v in row["x"].items():
+                assert _close(x_all[r * n_y + var[k]], v, rtol, atol), f"row {r} {k}"
+            for pk, sv in (row.get("S") or {}).items():
+                col = wrt.index(par[pk])
+                for k, v in sv.items():
+                    got = s_all[r * n_y * n_wrt + col * n_y + var[k]]
+                    assert _close(got, v, rtol, atol), f"row {r} d{k}/d{pk}"
+        for cp in exp["checkpoints"]:
+            k = cp["node"]
+            cx = (ct.c_double * n_y)()
+            cpp = (ct.c_double * n_p)()
+            cs = (ct.c_double * max(n_wrt * n_y, 1))()
+            cdp = (ct.c_double * max(n_wrt * n_p, 1))()
+            oc = (ct.c_double * 2)()
+            assert lib.mxn_tree_checkpoint(k, cx, cpp, cs, cdp, oc) == 0, f"no checkpoint {k}"
+            for name, v in cp["x"].items():
+                assert _close(cx[var[name]], v, rtol, atol)
+            for name, v in (cp.get("p") or {}).items():
+                assert _close(cpp[par[name]], v, rtol, atol)
+            for pk, sv in (cp.get("S") or {}).items():
+                col = wrt.index(par[pk])
+                for name, v in sv.items():
+                    assert _close(cs[col * n_y + var[name]], v, rtol, atol)
+            for pk, sv in (cp.get("P") or {}).items():
+                col = wrt.index(par[pk])
+                for name, v in sv.items():
+                    assert _close(cdp[col * n_p + par[name]], v, rtol, atol)
+            assert _close(oc[0], cp["offset"], 1e-12, 1e-12)
+    finally:
+        lib.mxn_tree_free()
+        lib.mxn_model_remove(handle)
+        del keep
+
+
+CASES = [
+    pytest.param(path, solver, id=f"{path.stem}-{solver}")
+    for path in VECTORS
+    for solver in json.loads(path.read_text())["solvers"]
+]
+
+
+def test_vectors_vendored() -> None:
+    assert len(VECTORS) >= 11
+
+
+@pytest.mark.parametrize(("path", "solver"), CASES)
+def test_conformance(path: Path, solver: int) -> None:
+    _run(json.loads(path.read_text()), solver)

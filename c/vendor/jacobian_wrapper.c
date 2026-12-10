@@ -67,6 +67,7 @@
  */
 
 #include "fit_experiments.h"
+#include "fit_tree.h"
 #include "minpack/cminpack.h"
 #include <math.h>
 #include <stdint.h>
@@ -224,19 +225,25 @@ typedef struct {
   /* lmder_bc's bounds on x (length n_theta, -inf / +inf where unbounded), from the hard
    * boxes of the prior table; NULL without any (then lmder_bc is lmder). */
   double *lb, *ub;
-  /* The value of every residual at an infeasible trial point: at least 1e3
-   * times the largest residual of any finite evaluation, the penalty rows of
-   * failed solves left out (so lmder's actred test always rejects it), 1e5 at
-   * least. Grows only, so
-   * it stays above the residuals of the accepted point across chunks. */
-  double infeasible_value;
+  /* Rejected steps: an infeasible prior row or a failed evaluation sets every residual to
+   * rej.infeasible_value (fit_experiments.h's ExpRejection). */
+  ExpRejection rej;
+
+  /* Op-tree experiments (jacobian_init_tree), NULL for fit_experiments.h's layout. Then
+   * pars is θ itself (n_pars = n_theta, theta_idx the identity), so build_pars_full
+   * gives θ. */
+  TreeProblem *tree;
 } JacobianSession;
+
+/* The experiment that failed jacobian_init's start evaluation (-9), -1 otherwise. */
+static int g_init_failed_exp = -1;
 
 static JacobianSession *g_jac = NULL;
 
 static void jacobian_session_free(JacobianSession *s) {
   if (!s) return;
   exp_problem_free(&s->P);
+  tree_problem_free(s->tree);
   free(s->pars);
   free(s->theta_idx);
   free(s->log_flags);
@@ -248,7 +255,15 @@ static void jacobian_session_free(JacobianSession *s) {
 }
 
 /* All residuals: the data rows, then one row per prior. */
-static int session_m(const JacobianSession *s) { return exp_m(&s->P) + s->priors.n; }
+static int data_m(const JacobianSession *s) { return s->tree ? tree_m(s->tree) : exp_m(&s->P); }
+static int session_m(const JacobianSession *s) { return data_m(s) + s->priors.n; }
+
+/* The data residuals at pars_full (θ itself for op-tree experiments). */
+static int data_residuals(const JacobianSession *s, const double *pars_full, double *fvec,
+                          double *model_out, int *failed) {
+  if (s->tree) return tree_residuals(s->tree, pars_full, fvec, model_out, failed);
+  return exp_residuals(&s->P, g_plain_fn, pars_full, fvec, model_out, failed);
+}
 
 /* One prior row at x: r and dr = d r / d x[col], x being ln theta for a
  * log-fitted column. For such a column T is applied to x directly (ln theta
@@ -306,7 +321,7 @@ static int prior_row(const JacobianSession *s, int i, const double *x, double *r
  * evaluation, so both iflags agree on feasibility. */
 static int prior_rows(const JacobianSession *s, const double *x, double *fvec, double *fjac,
                       int ldfjac) {
-  const int m_data = exp_m(&s->P);
+  const int m_data = data_m(s);
   for (int i = 0; i < s->priors.n; i++) {
     double r, dr;
     if (!prior_row(s, i, x, &r, &dr)) return 0;
@@ -453,6 +468,12 @@ static void jacobian_point(void *vctx, int e, int seg, int j, double t, const do
  * allocation failure. */
 static int compute_jacobian(const JacobianSession *s, const double *x, const double *pars_full,
                             double *fjac, int ldfjac) {
+  if (s->tree) {
+    memset(fjac, 0, (size_t)ldfjac * (size_t)s->n_theta * sizeof(double));
+    if (tree_jacobian(s->tree, pars_full, s->log_flags, fjac, ldfjac) != 0) return -1;
+    prior_rows(s, x, NULL, fjac, ldfjac);
+    return 0;
+  }
   const ExpProblem *P = &s->P;
   const int n_aug = P->n_y * (1 + s->n_theta);
   memset(fjac, 0, (size_t)ldfjac * (size_t)s->n_theta * sizeof(double));
@@ -531,7 +552,7 @@ static int jacobian_fcn(void *p, int m, int n, const double *x, double *fvec,
    * simulation; it is still an evaluation (progress, cancel poll). */
   if (!prior_rows(s, x, iflag == 1 ? fvec : NULL, NULL, ldfjac)) {
     if (iflag == 1) {
-      for (int k = 0; k < m; k++) fvec[k] = s->infeasible_value;
+      exp_rejection_apply(&s->rej, m, fvec, -1, 1);
     } else {
       memset(fjac, 0, (size_t)ldfjac * (size_t)s->n_theta * sizeof(double));
     }
@@ -545,25 +566,15 @@ static int jacobian_fcn(void *p, int m, int n, const double *x, double *fvec,
   build_pars_full(s, x, pars_full);
 
   if (iflag == 1) {
-    int n_penalised = 0;
-    if (exp_residuals_counted(&s->P, g_plain_fn, pars_full, fvec, NULL, &n_penalised) < 0) {
+    int failed = -1;
+    if (data_residuals(s, pars_full, fvec, NULL, &failed) < 0) {
       free(pars_full);
       return -1;
     }
     free(pars_full);
-    /* From the other rows when some are penalised (a failed ODE solve): those
-     * must not inflate it, but large residuals next to them must still raise
-     * it. P >= 1e5 = 100 * EXP_PENALTY keeps it above the penalty rows. */
-    {
-      double big = 1.0;
-      int finite = 1;
-      for (int k = 0; k < m; k++) {
-        if (!isfinite(fvec[k])) finite = 0;
-        else if (n_penalised > 0 && fabs(fvec[k]) == EXP_PENALTY) continue;
-        else if (fabs(fvec[k]) > big) big = fabs(fvec[k]);
-      }
-      if (finite && 1e3 * big > s->infeasible_value) s->infeasible_value = 1e3 * big;
-    }
+    /* A failed evaluation (a failed solve, a non-finite model value) is a rejected step;
+     * too many in a row stop the fit. */
+    if (exp_rejection_apply(&s->rej, m, fvec, failed, 0) != 0) return EXP_EVAL_FAILED;
     report_jacobian_progress(s, m, fvec);
     /* lmder evaluates trial points into a work array and only copies them
      * into x on acceptance, so x stays at the last accepted point. */
@@ -597,6 +608,112 @@ static int jacobian_fcn(void *p, int m, int n, const double *x, double *fvec,
 /* Exported API                                                        */
 /* ------------------------------------------------------------------ */
 
+/* The common tail of jacobian_init / jacobian_init_tree, the experiments set up in s:
+ * the parameters and θ, the priors and boxes, the start's evaluation. Frees s on failure;
+ * returns 0 (s is the session then) or the init's error code. */
+static int session_finish(JacobianSession *s, int n_pars, const double *pars, int n_theta,
+                          const int *theta_idx, const int *log_flags,
+                          double target_residual_norm, int progress_interval) {
+  int rc = 0;
+  if (prior_table_check(&s->priors, n_theta) != 0) rc = -8;
+  if (rc == 0 && session_m(s) < n_theta) rc = -7; /* lmder needs m >= n */
+  if (rc != 0) {
+    jacobian_session_free(s);
+    return rc;
+  }
+  s->n_pars = n_pars;
+  s->n_theta = n_theta;
+  s->pars = (double *)malloc((size_t)(n_pars > 0 ? n_pars : 1) * sizeof(double));
+  s->theta_idx = (int *)malloc((size_t)(n_theta > 0 ? n_theta : 1) * sizeof(int));
+  s->log_flags = (int *)malloc((size_t)(n_theta > 0 ? n_theta : 1) * sizeof(int));
+  s->x = (double *)malloc((size_t)(n_theta > 0 ? n_theta : 1) * sizeof(double));
+  if (!s->pars || !s->theta_idx || !s->log_flags || !s->x) {
+    jacobian_session_free(s);
+    return -1;
+  }
+  memcpy(s->pars, pars, (size_t)n_pars * sizeof(double));
+  memcpy(s->theta_idx, theta_idx, (size_t)n_theta * sizeof(int));
+  memcpy(s->log_flags, log_flags, (size_t)n_theta * sizeof(int));
+  /* the augmented walks' directions (fit_experiments.h's layout) */
+  s->P.n_fit = n_theta;
+  s->P.fit_idx = s->theta_idx;
+
+  s->target_residual_norm = target_residual_norm;
+  s->total_nfev = 0;
+  s->progress_interval = progress_interval;
+  s->chunk_nfev = 0;
+  s->last_info = 0;
+  s->last_residual_norm = 0.0;
+  exp_rejection_init(&s->rej);
+
+  for (int i = 0; i < n_theta; i++) {
+    double v = pars[theta_idx[i]];
+    if (!isfinite(v) || (log_flags[i] && v <= 0.0)) {
+      jacobian_session_free(s);
+      return -2;
+    }
+    if (log_flags[i]) {
+      s->x[i] = log(v);
+    } else {
+      s->x[i] = v;
+    }
+  }
+  rc = box_bounds(s);
+  if (rc != 0) {
+    jacobian_session_free(s);
+    return rc;
+  }
+  if (session_m(s) < n_theta) { /* the boxes were rows before box_bounds */
+    jacobian_session_free(s);
+    return -7;
+  }
+  /* A start outside a box: lmder_bc would return 0 without a step. */
+  for (int i = 0; s->lb && i < n_theta; i++) {
+    if (!(s->lb[i] <= s->x[i] && s->x[i] <= s->ub[i])) {
+      jacobian_session_free(s);
+      return -2;
+    }
+  }
+  if (!prior_rows(s, s->x, NULL, NULL, 0)) {
+    jacobian_session_free(s);
+    return -2;
+  }
+
+  /* Evaluate the initial residual so the caller has a real "before
+   * optimization" data point, nfev=0 like fit_wrapper.c's fit_init. A start
+   * whose evaluation fails is an error (-9, jacobian_failed_experiment names
+   * the experiment): there is no accepted point to fall back on. */
+  {
+    int m = session_m(s), failed = -1;
+    double *fvec0 = (double *)malloc((size_t)(m > 0 ? m : 1) * sizeof(double));
+    double *pars_full = (double *)malloc((size_t)(n_pars > 0 ? n_pars : 1) * sizeof(double));
+    if (!fvec0 || !pars_full) {
+      free(fvec0);
+      free(pars_full);
+      jacobian_session_free(s);
+      return -1;
+    }
+    build_pars_full(s, s->x, pars_full);
+    prior_rows(s, s->x, fvec0, NULL, m);
+    rc = data_residuals(s, pars_full, fvec0, NULL, &failed);
+    free(pars_full);
+    if (rc != 0 || failed >= 0) {
+      free(fvec0);
+      jacobian_session_free(s);
+      g_init_failed_exp = failed;
+      return rc != 0 ? -1 : -9;
+    }
+    exp_rejection_apply(&s->rej, m, fvec0, -1, 0);
+    double ss = 0.0;
+    for (int k = 0; k < m; k++) ss += fvec0[k] * fvec0[k];
+    s->last_residual_norm = sqrt(ss);
+    free(fvec0);
+  }
+  g_jac = s;
+
+  return 0;
+}
+
 /*
  * jacobian_init — one-time setup for an analytic-Jacobian fit session. Call
  * jacobian_set_plain_fn()/jacobian_set_augmented_fn() (and, with derived
@@ -612,7 +729,9 @@ static int jacobian_fcn(void *p, int m, int n, const double *x, double *fvec,
  * range or a repeated one, -7 if there are fewer residuals (data rows plus
  * prior rows) than fitted parameters, -8 if the prior table of
  * jacobian_set_priors is invalid. -2 also covers a start outside the support
- * of a prior (see prior_row) or outside a hard box, and an empty box. Hard
+ * of a prior (see prior_row) or outside a hard box, and an empty box. -9 if
+ * the start's evaluation fails (a failed solve or a non-finite model value of
+ * experiment jacobian_failed_experiment()). Hard
  * boxes are bounds, not rows, so they don't count towards -7. The pending prior table is taken over on every
  * path, so it never carries over to a later init.
  */
@@ -652,9 +771,8 @@ int jacobian_init(int n_y, double *y0, int n_pars, double *pars, int n_theta,
   }
   /* SOLVER_CVODE_*: sensitivities by CVODES' corrector, g_aug_fn as their RHS */
   s->P.plain_fn = g_plain_fn;
+  g_init_failed_exp = -1;
   rc = exp_check_fit_idx(&s->P, n_theta, theta_idx);
-  if (rc == 0 && prior_table_check(&s->priors, n_theta) != 0) rc = -8;
-  if (rc == 0 && session_m(s) < n_theta) rc = -7; /* lmder needs m >= n */
   if (rc != 0) {
     jacobian_session_free(s);
     return rc;
@@ -664,78 +782,61 @@ int jacobian_init(int n_y, double *y0, int n_pars, double *pars, int n_theta,
     return -4;
   }
 
-  s->n_pars = n_pars;
-  s->n_theta = n_theta;
-  s->pars = (double *)malloc((size_t)(n_pars > 0 ? n_pars : 1) * sizeof(double));
-  s->theta_idx = (int *)malloc((size_t)(n_theta > 0 ? n_theta : 1) * sizeof(int));
-  s->log_flags = (int *)malloc((size_t)(n_theta > 0 ? n_theta : 1) * sizeof(int));
-  s->x = (double *)malloc((size_t)(n_theta > 0 ? n_theta : 1) * sizeof(double));
-  if (!s->pars || !s->theta_idx || !s->log_flags || !s->x) {
-    jacobian_session_free(s);
+  return session_finish(s, n_pars, pars, n_theta, theta_idx, log_flags, target_residual_norm,
+                        progress_interval);
+}
+
+/*
+ * jacobian_init_tree — jacobian_init for op-tree experiments (fit_tree.h, MxlPy #296):
+ * scenario fit conditions with `from` prefixes (each shared prefix runs once per
+ * evaluation) and per-condition edits (a model handle per structure). The tree, roots,
+ * θ / target maps and observations are tree_problem_init's; theta0 the start (natural
+ * values), log_flags as jacobian_init. The models' augmented RHS integrates the
+ * sensitivities (the directions of each handle must cover θ). Priors (jacobian_set_priors),
+ * bounds, the cancel hook, progress, rejected steps and the getters work as for
+ * jacobian_init; jacobian_get_params writes θ (n_theta values) and
+ * jacobian_failed_experiment names the failed node.
+ *
+ * Returns 0, -1 out of memory, -2 as jacobian_init (θ non-finite, a log one <= 0, a start
+ * outside a prior's support or a box), -3 inconsistent (tree_problem_init), -5 derived
+ * targets of a model without derived functions, -7 fewer residuals than θ, -8 an invalid
+ * prior table, -9 the start's evaluation fails.
+ */
+int jacobian_init_tree(int n_handles, int *handles, int n_nodes, int *parent, int *node_model,
+                       int *op_start, int *op_count, int n_ops, int *op_code, int *op_iarg,
+                       int *op_darg, int n_iargs, int *iargs, int n_dargs, double *dargs,
+                       double *root_x, double *root_p, int n_theta, double *theta0,
+                       int *theta_idx, int *log_flags, int n_targets, int *target_kind,
+                       int *target_index, double *target_scale, int *obs_off, int *obs_n,
+                       int n_points, double *data_y, int solver_id, double rtol, double atol,
+                       double target_residual_norm, int progress_interval) {
+  jacobian_free();
+  g_init_failed_exp = -1;
+  JacobianSession *s = (JacobianSession *)calloc(1, sizeof(JacobianSession));
+  int *identity = (int *)malloc((size_t)(n_theta > 0 ? n_theta : 1) * sizeof(int));
+  if (!s || !identity) {
+    free(s);
+    free(identity);
+    prior_table_free(&g_pending_priors);
     return -1;
   }
-  memcpy(s->pars, pars, (size_t)n_pars * sizeof(double));
-  memcpy(s->theta_idx, theta_idx, (size_t)n_theta * sizeof(int));
-  memcpy(s->log_flags, log_flags, (size_t)n_theta * sizeof(int));
-
-  s->target_residual_norm = target_residual_norm;
-  s->total_nfev = 0;
-  s->progress_interval = progress_interval;
-  s->chunk_nfev = 0;
-  s->last_info = 0;
-  s->last_residual_norm = 0.0;
-  s->infeasible_value = 1e5;
-
-  for (int i = 0; i < n_theta; i++) {
-    double v = pars[theta_idx[i]];
-    if (!isfinite(v) || (log_flags[i] && v <= 0.0)) {
-      jacobian_session_free(s);
-      return -2;
-    }
-    if (log_flags[i]) {
-      s->x[i] = log(v);
-    } else {
-      s->x[i] = v;
-    }
-  }
-  rc = box_bounds(s);
+  s->priors = g_pending_priors;
+  memset(&g_pending_priors, 0, sizeof g_pending_priors);
+  int rc = tree_problem_init(&s->tree, n_handles, handles, n_nodes, parent, node_model, op_start,
+                             op_count, n_ops, op_code, op_iarg, op_darg, n_iargs, iargs, n_dargs,
+                             dargs, root_x, root_p, n_theta, theta_idx, n_targets, target_kind,
+                             target_index, target_scale, obs_off, obs_n, n_points, data_y,
+                             solver_id, rtol, atol);
   if (rc != 0) {
+    free(identity);
     jacobian_session_free(s);
     return rc;
   }
-  if (session_m(s) < n_theta) { /* the boxes were rows before box_bounds */
-    jacobian_session_free(s);
-    return -7;
-  }
-  /* A start outside a box: lmder_bc would return 0 without a step. */
-  for (int i = 0; s->lb && i < n_theta; i++) {
-    if (!(s->lb[i] <= s->x[i] && s->x[i] <= s->ub[i])) {
-      jacobian_session_free(s);
-      return -2;
-    }
-  }
-  if (!prior_rows(s, s->x, NULL, NULL, 0)) {
-    jacobian_session_free(s);
-    return -2;
-  }
-
-  g_jac = s;
-
-  /* Evaluate the initial residual so the caller has a real "before
-   * optimization" data point, nfev=0 like fit_wrapper.c's fit_init. */
-  {
-    int m = session_m(s);
-    double *fvec0 = (double *)malloc((size_t)(m > 0 ? m : 1) * sizeof(double));
-    if (fvec0) {
-      jacobian_fcn(NULL, m, n_theta, s->x, fvec0, NULL, m, 1);
-      double ss = 0.0;
-      for (int k = 0; k < m; k++) ss += fvec0[k] * fvec0[k];
-      s->last_residual_norm = sqrt(ss);
-      free(fvec0);
-    }
-  }
-
-  return 0;
+  for (int i = 0; i < n_theta; i++) identity[i] = i;
+  rc = session_finish(s, n_theta, theta0, n_theta, identity, log_flags, target_residual_norm,
+                      progress_interval);
+  free(identity);
+  return rc;
 }
 
 /*
@@ -753,7 +854,9 @@ int jacobian_init(int n_y, double *y0, int n_pars, double *pars, int n_theta,
  * exhausted; 1-4 = converged; 0,6,7,8 = stopped without full convergence;
  * FIT_TARGET_REACHED = -2; -1 = allocation failure), plus FIT_CANCELLED = -3
  * when the registered cancel function asked to stop (jacobian_set_cancel_fn;
- * the parameters stay at the last accepted point).
+ * the parameters stay at the last accepted point), and EXP_EVAL_FAILED = -4 after
+ * EXP_MAX_REJECTED failed evaluations in a row (jacobian_failed_experiment names
+ * the experiment; the parameters stay at the last accepted point).
  */
 int jacobian_chunk(int maxfev) {
   JacobianSession *s = g_jac;
@@ -840,6 +943,7 @@ int jacobian_chunk(int maxfev) {
     if (info == 5) break;
     if (info == FIT_TARGET_REACHED) break;
     if (info == FIT_CANCELLED) break;
+    if (info == EXP_EVAL_FAILED) break;
 
     double diff = 0.0, base = 0.0;
     for (int i = 0; i < n; i++) {
@@ -873,11 +977,18 @@ int jacobian_chunk(int maxfev) {
 
 int jacobian_get_nfev(void) { return g_jac ? g_jac->total_nfev : 0; }
 
+/* The experiment whose failed evaluation ended the last jacobian_chunk with
+ * EXP_EVAL_FAILED (the last of the failed evaluations in a row), or that failed
+ * jacobian_init's start (-9); -1 if none. */
+int jacobian_failed_experiment(void) {
+  return g_jac ? g_jac->rej.failed_exp : g_init_failed_exp;
+}
+
 double jacobian_get_residual_norm(void) { return g_jac ? g_jac->last_residual_norm : 0.0; }
 
 /* Writes the current full parameter vector (fixed values unchanged, theta
  * values as lmder has updated them, undoing the log-space transform) into
- * out (length n_pars). */
+ * out (length n_pars); for op-tree experiments θ (length n_theta). */
 void jacobian_get_params(double *out) {
   if (!g_jac) return;
   build_pars_full(g_jac, g_jac->x, out);
@@ -905,13 +1016,13 @@ int jacobian_get_jacobian(double *out) {
 int jacobian_get_predictions(double *out) {
   JacobianSession *s = g_jac;
   if (!s) return -1;
-  size_t m = (size_t)exp_m(&s->P);
+  size_t m = (size_t)data_m(s);
   double *fvec = (double *)malloc((m > 0 ? m : 1) * sizeof(double));
   double *pars_full = (double *)malloc((size_t)(s->n_pars > 0 ? s->n_pars : 1) * sizeof(double));
   int rc = -1;
   if (fvec && pars_full) {
     build_pars_full(s, s->x, pars_full);
-    rc = exp_residuals(&s->P, g_plain_fn, pars_full, fvec, out);
+    rc = data_residuals(s, pars_full, fvec, out, NULL);
   }
   free(fvec);
   free(pars_full);
