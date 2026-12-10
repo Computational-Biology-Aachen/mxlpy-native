@@ -28,7 +28,7 @@
 
 /* Bump whenever an exported signature or its meaning changes, together with ABI_VERSION
  * in mxlpy_native/__init__.py and the version MxlPy's Native integrator expects. */
-#define MXN_ABI_VERSION 9
+#define MXN_ABI_VERSION 10
 MXN_API int mxn_abi_version(void) { return MXN_ABI_VERSION; }
 
 extern int radau5_(integer *n, U_fp fcn, doublereal *x, doublereal *y, doublereal *xend, doublereal *h,
@@ -417,6 +417,7 @@ int jacobian_init_tree(int n_handles, int *handles, int n_nodes, int *parent, in
                        int *target_index, double *target_scale, int *obs_off, int *obs_n,
                        int n_points, double *data_y, int solver_id, double rtol, double atol,
                        double target_residual_norm, int progress_interval);
+int jacobian_tree_host(int n_host, int *host_m, intptr_t fn);
 
 /* plain: the model (n_y outputs); augmented: states then sensitivities, parameter-major
  * (n_y * (1 + n_theta) outputs); derived / derived_grad: derived targets and their gradients
@@ -488,12 +489,24 @@ MXN_API int mxn_fit_init_tree(int n_handles, int *handles, int n_nodes, int *par
                               rtol, atol, -1.0, 0);
 }
 
+/* Host experiments of the next mxn_fit_init_tree (fit_tree.h, ABI 10): n_host fit conditions
+ * the executor can't run, host_m[h] residual rows each after the data rows, evaluated by
+ * int fn(int exp, int n_theta, const double *theta, int want_jac, double *res, double *jac)
+ * (residuals, and with want_jac their Jacobian d res / d θ, host_m[h] x n_theta column-major
+ * at natural θ; nonzero: the condition failed, a rejected step). The next mxn_fit_init_tree
+ * consumes them; mxn_fit_failed_experiment names host experiment h as n_nodes + h. Returns
+ * 0, -1 out of memory, -3 invalid arguments. */
+MXN_API int mxn_fit_tree_host(int n_host, int *host_m, intptr_t fn) {
+    return jacobian_tree_host(n_host, host_m, fn);
+}
+
 /* Runs lmder_bc (lmder without hard boxes) for at most maxfev residual evaluations. Returns MINPACK's info: 1-4 converged,
  * 5 out of evaluations (call again to continue), -3 cancelled (mxn_fit_set_cancel_fn), -4 too
  * many failed evaluations in a row (each is a rejected step; mxn_fit_failed_experiment names
  * the last failed experiment), others failed. */
 MXN_API int mxn_fit_chunk(int maxfev) { return jacobian_chunk(maxfev); }
-/* The experiment (op-tree fits: node) whose evaluation failed last, -1 if none. */
+/* The experiment (op-tree fits: node, host experiment h: n_nodes + h) whose evaluation
+ * failed last, -1 if none. */
 MXN_API int mxn_fit_failed_experiment(void) { return jacobian_failed_experiment(); }
 MXN_API int mxn_fit_nfev(void) { return jacobian_get_nfev(); }
 MXN_API double mxn_fit_residual_norm(void) { return jacobian_get_residual_norm(); }
