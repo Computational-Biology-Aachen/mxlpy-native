@@ -271,11 +271,11 @@ def test_fit_init_tree_fits_a_from_continuation() -> None:
     data = _doubles(2 * math.exp(-k_true), 2 * math.exp(-2 * k_true))
     d = ct.c_double
     i, p = ct.c_int, ct.c_void_p
-    lib.mxn_fit_init_tree.argtypes = [i, p, i, *[p] * 4, i, *[p] * 3, i, p, i, *[p] * 3, i,
+    lib.mxn_fit_init_tree.argtypes = [i, p, i, *[p] * 4, i, *[p] * 5, i, p, i, *[p] * 3, i,
         *[p] * 3, i, *[p] * 5, i, p, i, d, d]  # fmt: skip
     rc = lib.mxn_fit_init_tree(
         1, _ints(h), 2, _ints(-1, 0), _ints(0, 0), _ints(0, 3), _ints(3, 3),
-        6, op_code, op_iarg, op_darg, 2, iargs, 6, dargs,
+        6, op_code, None, None, op_iarg, op_darg, 2, iargs, 6, dargs,
         _doubles(2.0), _doubles(0.2), 1, _doubles(0.2), _ints(0), _ints(1),
         1, _ints(0), _ints(0), _doubles(1.0), _ints(0, 1), _ints(1, 1), 2, data,
         _RADAU5, 1e-10, 1e-12,

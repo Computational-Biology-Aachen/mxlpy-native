@@ -209,8 +209,11 @@ int exp_residuals(const ExpProblem *P, ModelFn fn, const double *pars_trial, dou
  * reject (actred = -1), so they shrink the trust region and try a shorter step. After
  * EXP_MAX_REJECTED failed evaluations in a row the driver stops with EXP_EVAL_FAILED (as
  * pyPESTO / scipy's TRF give up on a non-finite objective). Replaces the EXP_PENALTY rows,
- * whose plateau lmdif / lmder could converge on. */
-#define EXP_MAX_REJECTED 25
+ * whose plateau lmdif / lmder could converge on. Each rejection cuts the trust region at
+ * least 10x, so MINPACK's xtol test (delta <= xtol ||x||) can end the run first, with info
+ * 2 at the last accepted point: after a run of rejections that means the fit is boxed in by
+ * failing evaluations, not converged. The cap is low so it usually comes first. */
+#define EXP_MAX_REJECTED 8
 /* fit_chunk / jacobian_chunk: failed evaluations kept coming (see exp_rejection_failed). */
 #define EXP_EVAL_FAILED (-4)
 

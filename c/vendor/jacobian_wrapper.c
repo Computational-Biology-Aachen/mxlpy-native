@@ -803,8 +803,8 @@ int jacobian_init(int n_y, double *y0, int n_pars, double *pars, int n_theta,
  * prior table, -9 the start's evaluation fails.
  */
 int jacobian_init_tree(int n_handles, int *handles, int n_nodes, int *parent, int *node_model,
-                       int *op_start, int *op_count, int n_ops, int *op_code, int *op_iarg,
-                       int *op_darg, int n_iargs, int *iargs, int n_dargs, double *dargs,
+                       int *op_start, int *op_count, int n_ops, int *op_code, int *op_flags,
+                       int *op_tau, int *op_iarg, int *op_darg, int n_iargs, int *iargs, int n_dargs, double *dargs,
                        double *root_x, double *root_p, int n_theta, double *theta0,
                        int *theta_idx, int *log_flags, int n_targets, int *target_kind,
                        int *target_index, double *target_scale, int *obs_off, int *obs_n,
@@ -823,7 +823,8 @@ int jacobian_init_tree(int n_handles, int *handles, int n_nodes, int *parent, in
   s->priors = g_pending_priors;
   memset(&g_pending_priors, 0, sizeof g_pending_priors);
   int rc = tree_problem_init(&s->tree, n_handles, handles, n_nodes, parent, node_model, op_start,
-                             op_count, n_ops, op_code, op_iarg, op_darg, n_iargs, iargs, n_dargs,
+                             op_count, n_ops, op_code, op_flags, op_tau, op_iarg, op_darg, n_iargs,
+                             iargs, n_dargs,
                              dargs, root_x, root_p, n_theta, theta_idx, n_targets, target_kind,
                              target_index, target_scale, obs_off, obs_n, n_points, data_y,
                              solver_id, rtol, atol);

@@ -117,6 +117,7 @@ typedef struct {
   int *status;
   int *has_cp;
   size_t *cp_x_off, *cp_p_off;
+  int *cp_nx, *cp_np; /* each node's model's n_y / n_pars */
   double *cp_x, *cp_p, *cp_S, *cp_P, *cp_oc;
   size_t cp_x_len, cp_p_len;
 } Result;
@@ -136,6 +137,8 @@ void ot_result_free(void) {
   free(g_res.has_cp);
   free(g_res.cp_x_off);
   free(g_res.cp_p_off);
+  free(g_res.cp_nx);
+  free(g_res.cp_np);
   free(g_res.cp_x);
   free(g_res.cp_p);
   free(g_res.cp_S);
@@ -202,7 +205,7 @@ static int res_node(void *ctx, int node, int status, const OtState *st) {
   if (!st) return 0;
   const OtModel *M = &r->models[r->node_model[node]];
   const size_t w = (size_t)r->n_wrt;
-  /* checkpoint arrays are sized for the largest model up front (see ot_run_tree) */
+  /* checkpoint slots are laid out per node by ot_run_tree */
   memcpy(r->cp_x + r->cp_x_off[node], st->x, (size_t)M->n_y * sizeof(double));
   memcpy(r->cp_p + r->cp_p_off[node], st->p, (size_t)M->n_pars * sizeof(double));
   if (w > 0) {
@@ -254,8 +257,11 @@ int ot_run_tree(int n_handles, const int *handles, int n_nodes, const int *paren
   r->has_cp = (int *)calloc(nn, sizeof(int));
   r->cp_x_off = (size_t *)calloc(nn, sizeof(size_t));
   r->cp_p_off = (size_t *)calloc(nn, sizeof(size_t));
+  r->cp_nx = (int *)calloc(nn, sizeof(int));
+  r->cp_np = (int *)calloc(nn, sizeof(int));
   r->cp_oc = (double *)calloc(2 * nn, sizeof(double));
-  if (!roots || !r->status || !r->has_cp || !r->cp_x_off || !r->cp_p_off || !r->cp_oc) {
+  if (!roots || !r->status || !r->has_cp || !r->cp_x_off || !r->cp_p_off || !r->cp_nx || !r->cp_np ||
+      !r->cp_oc) {
     free(roots);
     free(models);
     ot_result_free();
@@ -266,6 +272,8 @@ int ot_run_tree(int n_handles, const int *handles, int n_nodes, const int *paren
     const OtModel *M = &models[node_model[k]];
     r->cp_x_off[k] = xo;
     r->cp_p_off[k] = po;
+    r->cp_nx[k] = M->n_y;
+    r->cp_np[k] = M->n_pars;
     if (flags[k] & OT_NODE_CHECKPOINT) {
       xo += (size_t)M->n_y;
       po += (size_t)M->n_pars;
@@ -339,15 +347,7 @@ int ot_result_get_checkpoint(int k, double *x, double *p, double *S, double *P,
                              double *offset_clock) {
   const Result *r = &g_res;
   if (k < 0 || k >= r->n_nodes || !r->has_cp[k]) return -1;
-  /* sizes: the gap to the next node's offset (or the end) */
-  size_t nx = r->cp_x_len - r->cp_x_off[k], np = r->cp_p_len - r->cp_p_off[k];
-  for (int j = k + 1; j < r->n_nodes; j++) {
-    if (r->cp_x_off[j] != r->cp_x_off[k] || r->cp_p_off[j] != r->cp_p_off[k]) {
-      nx = r->cp_x_off[j] - r->cp_x_off[k];
-      np = r->cp_p_off[j] - r->cp_p_off[k];
-      break;
-    }
-  }
+  const size_t nx = (size_t)r->cp_nx[k], np = (size_t)r->cp_np[k];
   const size_t w = (size_t)r->n_wrt;
   if (x) memcpy(x, r->cp_x + r->cp_x_off[k], nx * sizeof(double));
   if (p) memcpy(p, r->cp_p + r->cp_p_off[k], np * sizeof(double));

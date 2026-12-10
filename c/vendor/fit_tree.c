@@ -13,7 +13,7 @@ struct TreeProblem {
   /* the tree (owned copies) */
   int n_nodes, n_ops, n_iargs, n_dargs;
   int *parent, *node_model, *flags, *op_start, *op_count;
-  int *op_code, *op_iarg, *op_darg, *iargs;
+  int *op_code, *op_flags, *op_tau, *op_iarg, *op_darg, *iargs;
   double *dargs;
   /* roots */
   int n_roots;
@@ -51,6 +51,8 @@ void tree_problem_free(TreeProblem *Q) {
   free(Q->op_code);
   free(Q->op_iarg);
   free(Q->op_darg);
+  free(Q->op_flags);
+  free(Q->op_tau);
   free(Q->iargs);
   free(Q->dargs);
   free(Q->root_node);
@@ -89,8 +91,8 @@ static size_t data_index(const TreeProblem *Q, int k, int t, int j) {
 
 int tree_problem_init(TreeProblem **out, int n_handles, const int *handles, int n_nodes,
                       const int *parent, const int *node_model, const int *op_start,
-                      const int *op_count, int n_ops, const int *op_code, const int *op_iarg,
-                      const int *op_darg, int n_iargs, const int *iargs, int n_dargs,
+                      const int *op_count, int n_ops, const int *op_code, const int *op_flags,
+                      const int *op_tau, const int *op_iarg, const int *op_darg, int n_iargs, const int *iargs, int n_dargs,
                       const double *dargs, const double *root_x, const double *root_p,
                       int n_theta, const int *theta_idx, int n_targets, const int *target_kind,
                       const int *target_index, const double *target_scale, const int *obs_off,
@@ -129,6 +131,8 @@ int tree_problem_init(TreeProblem **out, int n_handles, const int *handles, int 
   Q->op_code = (int *)dup(op_code, (size_t)n_ops * ni);
   Q->op_iarg = (int *)dup(op_iarg, (size_t)n_ops * ni);
   Q->op_darg = (int *)dup(op_darg, (size_t)n_ops * ni);
+  Q->op_flags = op_flags ? (int *)dup(op_flags, (size_t)n_ops * ni) : NULL;
+  Q->op_tau = op_tau ? (int *)dup(op_tau, (size_t)n_ops * ni) : NULL;
   Q->iargs = (int *)dup(iargs, (size_t)n_iargs * ni);
   Q->dargs = (double *)dup(dargs, (size_t)n_dargs * nd);
   Q->n_theta = n_theta;
@@ -148,7 +152,7 @@ int tree_problem_init(TreeProblem **out, int n_handles, const int *handles, int 
   Q->derived = (double *)malloc((size_t)(Q->max_derived > 0 ? Q->max_derived : 1) * nd);
   Q->grad = (double *)malloc((size_t)(Q->max_derived * Q->max_g > 0 ? Q->max_derived * Q->max_g : 1) * nd);
   if (!Q->parent || !Q->node_model || !Q->flags || !Q->op_start || !Q->op_count || !Q->op_code ||
-      !Q->op_iarg || !Q->op_darg || !Q->iargs || !Q->dargs || !Q->theta_idx || !Q->target_kind ||
+      !Q->op_iarg || !Q->op_darg || (op_flags && !Q->op_flags) || (op_tau && !Q->op_tau) || !Q->iargs || !Q->dargs || !Q->theta_idx || !Q->target_kind ||
       !Q->target_index || !Q->target_scale || !Q->obs_off || !Q->obs_n || !Q->data_y ||
       !Q->rows_seen || !Q->derived || !Q->grad) {
     tree_problem_free(Q);
@@ -202,7 +206,7 @@ int tree_problem_init(TreeProblem **out, int n_handles, const int *handles, int 
   }
   if (rc == 0) {
     OtTree T = {n_nodes, Q->parent, Q->node_model, Q->flags, Q->op_start, Q->op_count, n_ops,
-                Q->op_code, NULL, NULL, Q->op_iarg, Q->op_darg, n_iargs, Q->iargs, n_dargs,
+                Q->op_code, Q->op_flags, Q->op_tau, Q->op_iarg, Q->op_darg, n_iargs, Q->iargs, n_dargs,
                 Q->dargs};
     OtOptions opt = {solver_id, rtol, atol, 0, n_theta};
     if (ot_check(Q->models, n_handles, &T, &opt) != 0) rc = -3;
@@ -361,7 +365,7 @@ static int run(TreeProblem *Q, Ctx *c, int sens) {
   memset(Q->rows_seen, 0, (size_t)(Q->n_nodes > 0 ? Q->n_nodes : 1) * sizeof(int));
   root_states(Q, c->theta, sens);
   OtTree T = {Q->n_nodes, Q->parent, Q->node_model, Q->flags, Q->op_start, Q->op_count,
-              Q->n_ops, Q->op_code, NULL, NULL, Q->op_iarg, Q->op_darg, Q->n_iargs, Q->iargs,
+              Q->n_ops, Q->op_code, Q->op_flags, Q->op_tau, Q->op_iarg, Q->op_darg, Q->n_iargs, Q->iargs,
               Q->n_dargs, Q->dargs};
   OtStart start = {Q->n_roots, Q->states};
   OtOptions opt = {Q->solver_id, Q->rtol, Q->atol, 0, sens ? Q->n_theta : 0};

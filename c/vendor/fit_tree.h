@@ -27,14 +27,15 @@ typedef struct TreeProblem TreeProblem;
  * and dp/dθ starts as that selection. target_index[model * n_targets + t]: the state
  * (TARGET_STATE) or derived output (TARGET_DERIVED, the model's derived function) of
  * target t, -1 if the model has none (its observations must be NaN). Nodes with obs_n > 0
- * are recorded. Returns 0, -1 out of memory, -3 inconsistent (a bad handle, index, scale or
+ * are recorded. op_flags / op_tau: ot_run's reserved per-op slots (NULL: 0 / -1; Phase 1
+ * refuses anything else, Phases 2 and 3 use them without a new entry point). Returns 0, -1 out of memory, -3 inconsistent (a bad handle, index, scale or
  * observation layout, or a tree ot_check refuses), -5 derived targets of a model without
  * derived functions.
  */
 int tree_problem_init(TreeProblem **out, int n_handles, const int *handles, int n_nodes,
                       const int *parent, const int *node_model, const int *op_start,
-                      const int *op_count, int n_ops, const int *op_code, const int *op_iarg,
-                      const int *op_darg, int n_iargs, const int *iargs, int n_dargs,
+                      const int *op_count, int n_ops, const int *op_code, const int *op_flags,
+                      const int *op_tau, const int *op_iarg, const int *op_darg, int n_iargs, const int *iargs, int n_dargs,
                       const double *dargs, const double *root_x, const double *root_p,
                       int n_theta, const int *theta_idx, int n_targets, const int *target_kind,
                       const int *target_index, const double *target_scale, const int *obs_off,
