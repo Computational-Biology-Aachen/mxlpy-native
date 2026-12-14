@@ -436,7 +436,7 @@ def test_conformance(path: Path, solver: int) -> None:
     _run(json.loads(path.read_text()), solver)
 
 
-# Adjoints (ot_run_tree_taped / ot_tree_backward, ABI 12) ######################
+# Adjoints (ot_run_tree_taped / mxn_tree_backward, ABI 12) ######################
 
 ADJOINTS = sorted((Path(__file__).parent / "vendor" / "conformance" / "adjoint").glob("*.json"))
 _VJP = ct.CFUNCTYPE(None, ct.c_int, ct.c_double, _DP, _DP, _DP, _DP, _DP)
