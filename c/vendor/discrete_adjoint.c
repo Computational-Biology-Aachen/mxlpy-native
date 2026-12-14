@@ -44,18 +44,22 @@
 #include "f2c.h"
 #include "lsoda.h"
 #include "nordsieck_tape.h"
+#ifndef MXS_NO_CVODES
 #include "sundials/src/cvodes/cvodes_impl.h"
 #include <cvodes/cvodes.h>
-#include <math.h>
 #include <nvector/nvector_serial.h>
 #include <sunlinsol/sunlinsol_dense.h>
 #include <sunmatrix/sunmatrix_dense.h>
 #include <sunnonlinsol/sunnonlinsol_fixedpoint.h>
+#endif
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
 /* sundials/src/cvodes/cvodes.c (mxl-solvers patch) */
+#ifndef MXS_NO_CVODES
 int CVodeSetNordsieckTape(void *cvode_mem, const NtHooks *hooks);
+#endif
 
 typedef void (*DaModelFn)(int, double, double *, double *, double *);
 typedef void (*DaAdjointFn)(int, double, double *, double *, double *, double *, double *);
@@ -155,6 +159,7 @@ struct DaTape {
 
   double max_bytes;
   double bytes;
+  double t0; /* the start time */
 };
 
 int da_tape_steps(const DaTape *tape) { return tape ? tape->n_steps : 0; }
@@ -432,7 +437,7 @@ static int rd_forward(DaTape *T, double *y, const double *seg_t_end, double rtol
     free(R.y_prev);
     return DA_NO_MEMORY;
   }
-  double t = 0.0;
+  double t = T->t0;
   for (int g = 0; g < T->n_seg && idid > 0 && R.status == 0; g++) {
     memset(work, 0, (size_t)lwork * sizeof(doublereal));
     memset(iwork, 0, (size_t)liwork * sizeof(integer));
@@ -460,9 +465,9 @@ static int rd_forward(DaTape *T, double *y, const double *seg_t_end, double rtol
               &mljac, &mujac, (U_fp)rd_dummy, &imas, &mlmas, &mumas, (U_fp)rd_solout, &iout,
               work, &lwork, iwork, &liwork, R.pars, &ipar, &idid);
     } else if (g == 0) {
-      /* Only t = 0 */
+      /* Only t = t0 */
       while (R.next < R.n_points && R.t_points[R.next] <= x) {
-        add_point(T, -1, PT_INITIAL, 0.0, y);
+        add_point(T, -1, PT_INITIAL, x, y);
       }
     }
     t = xend;
@@ -625,10 +630,10 @@ static int ls_forward(DaTape *T, double *y, const double *seg_t_end, double rtol
     return DA_NO_MEMORY;
   }
   int status = 0;
-  double t = 0.0;
-  /* t = 0 points: the initial state */
+  double t = T->t0;
+  /* t = t0 points: the initial state */
   R.seg = 0;
-  while (R.next < R.n_points && R.t_points[R.next] <= 0.0) {
+  while (R.next < R.n_points && R.t_points[R.next] <= t) {
     double *op = push_op(T, NT_OUTPUT_Y, 1, &R.status);
     if (op) op[0] = R.next;
     add_point(T, -1, 0, R.t_points[R.next], y);
@@ -689,6 +694,8 @@ static int ls_forward(DaTape *T, double *y, const double *seg_t_end, double rtol
 /* CVODE forward                                                       */
 /* ------------------------------------------------------------------ */
 
+#ifndef MXS_NO_CVODES
+
 static int cv_rhs(sunrealtype t, N_Vector y, N_Vector dydt, void *user_data) {
   (void)user_data;
   int n = (int)N_VGetLength(y);
@@ -734,9 +741,9 @@ static int cv_forward(DaTape *T, double *y, const double *seg_t_end, double rtol
   }
   int flag = CV_SUCCESS;
   long int steps_before = 0;
-  double t = 0.0;
+  double t = T->t0;
   R.seg = 0;
-  while (R.next < R.n_points && R.t_points[R.next] <= 0.0) {
+  while (R.next < R.n_points && R.t_points[R.next] <= t) {
     double *op = push_op(T, NT_OUTPUT_Y, 1, &R.status);
     if (op) op[0] = R.next;
     add_point(T, -1, 0, R.t_points[R.next], y);
@@ -812,6 +819,15 @@ static int cv_forward(DaTape *T, double *y, const double *seg_t_end, double rtol
   if (R.status != 0) return R.status;
   return flag < 0 ? flag : 0;
 }
+#else
+/* Built without CVODES (radau5.wasm): CVODE methods are rejected. */
+static int cv_forward(DaTape *T, double *y, const double *seg_t_end, double rtol, double atol,
+                      int nmax, int options, double newton_scale, int adams) {
+  (void)T, (void)y, (void)seg_t_end, (void)rtol, (void)atol, (void)nmax, (void)options;
+  (void)newton_scale, (void)adams;
+  return DA_BAD_INPUT;
+}
+#endif
 
 /* ------------------------------------------------------------------ */
 /* Shared forward driver                                               */
@@ -842,7 +858,7 @@ static int predictions(const DaTape *T, const double *pt_states, const double *s
 }
 
 int da_forward(intptr_t model, intptr_t jac, intptr_t derived, int method, int n_y,
-               const double *y0, int n_pars, int n_seg, const double *seg_t_end,
+               double t0, const double *y0, int n_pars, int n_seg, const double *seg_t_end,
                const double *seg_pars, int n_points, const double *t_points, int n_targets,
                const int *target_kind, const int *target_index, int n_derived, double rtol,
                double atol, int nmax, int options, double newton_scale, double max_tape_bytes,
@@ -851,14 +867,15 @@ int da_forward(intptr_t model, intptr_t jac, intptr_t derived, int method, int n
   *out_tape = NULL;
   if (!(newton_scale > 0.0)) newton_scale = 1.0;
   if (method < DA_METHOD_RADAU5 || method > DA_METHOD_CVODE_ADAMS || n_y < 1 || n_seg < 1 ||
+      !isfinite(t0) ||
       !model || !jac || (n_derived > 0 && !derived)) {
     return DA_BAD_INPUT;
   }
   for (int g = 0; g < n_seg; g++) {
-    if (seg_t_end[g] < (g > 0 ? seg_t_end[g - 1] : 0.0)) return DA_BAD_INPUT;
+    if (seg_t_end[g] < (g > 0 ? seg_t_end[g - 1] : t0)) return DA_BAD_INPUT;
   }
   for (int j = 0; j < n_points; j++) {
-    if (t_points[j] < 0 || t_points[j] > seg_t_end[n_seg - 1] ||
+    if (t_points[j] < t0 || t_points[j] > seg_t_end[n_seg - 1] ||
         (j > 0 && t_points[j] < t_points[j - 1])) {
       return DA_BAD_INPUT;
     }
@@ -870,6 +887,7 @@ int da_forward(intptr_t model, intptr_t jac, intptr_t derived, int method, int n
   DaTape *T = (DaTape *)calloc(1, sizeof(DaTape));
   if (!T) return DA_NO_MEMORY;
   T->method = method;
+  T->t0 = t0;
   T->n = n_y;
   T->n_pars = n_pars;
   T->n_seg = n_seg;

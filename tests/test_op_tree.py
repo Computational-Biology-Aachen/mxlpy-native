@@ -434,3 +434,165 @@ def test_vectors_vendored() -> None:
 @pytest.mark.parametrize(("path", "solver"), CASES)
 def test_conformance(path: Path, solver: int) -> None:
     _run(json.loads(path.read_text()), solver)
+
+
+# Adjoints (ot_run_tree_taped / ot_tree_backward, ABI 12) ######################
+
+ADJOINTS = sorted((Path(__file__).parent / "vendor" / "conformance" / "adjoint").glob("*.json"))
+_VJP = ct.CFUNCTYPE(None, ct.c_int, ct.c_double, _DP, _DP, _DP, _DP, _DP)
+
+
+def _vjp(m: Model) -> Callable[..., None]:
+    """dlam = -J^T lam, dtheta = -lam^T df/dp over all parameters (from jac_rows, dfdp)."""
+    n_y, n_p = len(m.variables), len(m.parameters)
+
+    def vjp(n: int, t: float, y: Any, lam: Any, p: Any, dlam: Any, dth: Any) -> None:  # noqa: ARG001, PLR0913, PLR0917
+        j = m.jac_rows(p)
+        for a in range(n_y):
+            dlam[a] = -sum(j[i][a] * lam[i] for i in range(n_y))
+        for q in range(n_p):
+            d = m.dfdp[q](y, p) if q in m.dfdp else [0.0] * n_y
+            dth[q] = -sum(lam[i] * d[i] for i in range(n_y))
+
+    return vjp
+
+
+def _jac_of(m: Model) -> Callable[..., None]:
+    n_y = len(m.variables)
+
+    def jac(n: int, t: float, y: Any, out: Any, p: Any) -> None:  # noqa: ARG001
+        j = m.jac_rows(p)
+        for a in range(n_y):
+            for i in range(n_y):
+                out[a * n_y + i] = j[i][a]
+
+    return jac
+
+
+def _usable(vec: dict[str, Any]) -> bool:
+    """Vectors over this file's models without derived cotangents (MxlPy runs the rest)."""
+    models = vec.get("models") or {vec["model"]: {}}
+    variables = {v for n in models if n in MODELS for v in MODELS[n]().variables}
+    return all(n in MODELS for n in models) and all(
+        k in variables for c in vec["cotangents"] for k in c
+    )
+
+
+def _run_adjoint(vec: dict[str, Any], solver: int) -> None:  # noqa: C901, PLR0912, PLR0915
+    lib = mxlpy_native.load()
+    names = list(vec["models"])
+    model_idx = {n: i for i, n in enumerate(names)}
+    models = [MODELS[n]() for n in names]
+    for m in models:
+        if m.jac is None:
+            m.jac = _jac_of(m)
+    wrt = vec["wrt"]
+    n_wrt = len(wrt)
+    keep: list[Any] = []
+    handles: list[int] = []
+    lib.mxn_model_set_vjp.argtypes = [ct.c_int, ct.c_ssize_t]
+    try:
+        for n, m in zip(names, models, strict=True):
+            par = _names(m)[1]
+            h = _register(m, [par[d] for d in vec["models"][n]["directions"]], keep)
+            v = _VJP(_vjp(m))
+            keep.append(v)
+            assert h >= 0
+            assert lib.mxn_model_set_vjp(h, _addr(v)) == 0
+            handles.append(h)
+        w = _encode(vec, models, model_idx)
+        # OT_FLAG_TAPE on every INTEGRATE / STEADY; tau rows after an integrate's dargs
+        flags = [1 if c in (OT["integrate"], OT["steady"]) else 0 for c in w.op_code]
+        tau = [-1] * len(w.op_code)
+        ops = [op for node in vec["nodes"] for op in node["ops"]]
+        for o, op in enumerate(ops):
+            if "tau" in op:
+                tau[o] = len(w.dargs)
+                for end in ("start", "end"):
+                    w.dargs += [op["tau"][end].get(name, 0.0) for name in wrt]
+        root_nodes = [k for k, p in enumerate(w.parent) if p < 0]
+        root_x, root_p, root_dp, root_m = [], [], [], []
+        for r, k in zip(vec["roots"], root_nodes, strict=True):
+            m = models[w.node_model[k]]
+            var, par, _ = _names(m)
+            x = [0.0] * len(m.variables)
+            p = [0.0] * len(m.parameters)
+            for name, v in r["x"].items():
+                x[var[name]] = v
+            for name, v in r["p"].items():
+                p[par[name]] = v
+            pp = [0.0] * (n_wrt * len(p))
+            for q, name in enumerate(wrt):
+                if name in par:
+                    pp[q * len(p) + par[name]] = 1.0
+            root_x += x
+            root_p += p
+            root_dp += pp
+            root_m.append(m)
+        lib.mxn_run_tree_taped.argtypes = [ct.c_int, ct.c_void_p, ct.c_int, *[ct.c_void_p] * 5,
+            ct.c_int, *[ct.c_void_p] * 5, ct.c_int, ct.c_void_p, ct.c_int, *[ct.c_void_p] * 5,
+            ct.c_int, ct.c_double, ct.c_double, ct.c_int, ct.c_int, ct.c_double]  # fmt: skip
+        rc = lib.mxn_run_tree_taped(
+            len(handles), _ints(handles), len(w.parent), _ints(w.parent), _ints(w.node_model),
+            _ints(w.flags), _ints(w.op_start), _ints(w.op_count), len(w.op_code),
+            _ints(w.op_code), _ints(flags), _ints(tau), _ints(w.op_iarg), _ints(w.op_darg),
+            len(w.iargs), _ints(w.iargs), len(w.dargs), _doubles(w.dargs), _doubles(root_x),
+            _doubles(root_p), _doubles(root_dp), None, solver, vec["solver_rtol"],
+            vec["solver_atol"], 0, n_wrt, 0.0,
+        )  # fmt: skip
+        assert rc == 0
+        exp = vec["expected"]
+        n_rows = lib.mxn_tree_rows()
+        assert n_rows == len(exp["rows"])
+        op = (ct.c_int * max(n_rows, 1))()
+        lib.mxn_tree_get_rows(None, op, None, None, None, None, None, None)
+        cot: list[float] = []
+        for r, c in enumerate(vec["cotangents"]):
+            var = _names(models[w.op_model[op[r]]])[0]
+            row = [0.0] * len(var)
+            for k, v in c.items():
+                row[var[k]] = v
+            cot += row  # no derived values here (_usable)
+        assert lib.mxn_tape_cot_len() == len(cot)
+        grad = (ct.c_double * max(n_wrt, 1))()
+        lam = (ct.c_double * max(len(root_x), 1))()
+        lib.mxn_tree_backward.argtypes = [ct.c_void_p] * 3
+        rc = lib.mxn_tree_backward(_doubles(cot), grad, lam)
+        if "backward" in exp:
+            assert rc < 0
+            assert lib.mxn_tape_failed_node() == exp["backward"]["node"]
+            return
+        assert rc == 0
+        rtol, atol = vec["rtol"], vec["atol"]
+        for q, name in enumerate(wrt):
+            assert _close(grad[q], exp["gradient"][name], rtol, atol), f"dL/d{name}"
+        off = 0
+        for m, want in zip(root_m, exp["root_lambda"], strict=True):
+            var = _names(m)[0]
+            for name, v in want.items():
+                assert _close(lam[off + var[name]], v, rtol, atol), f"λ {name}"
+            off += len(m.variables)
+    finally:
+        lib.mxn_tape_free()
+        lib.mxn_tree_free()
+        for h in handles:
+            lib.mxn_model_remove(h)
+        del keep
+
+
+ADJOINT_CASES = [
+    pytest.param(path, solver, id=f"{path.stem}-{solver}")
+    for path in ADJOINTS
+    if _usable(json.loads(path.read_text()))
+    for solver in json.loads(path.read_text())["solvers"]
+]
+
+
+def test_adjoint_vectors_vendored() -> None:
+    assert len(ADJOINTS) >= 10
+    assert len(ADJOINT_CASES) >= 20
+
+
+@pytest.mark.parametrize(("path", "solver"), ADJOINT_CASES)
+def test_adjoint_conformance(path: Path, solver: int) -> None:
+    _run_adjoint(json.loads(path.read_text()), solver)

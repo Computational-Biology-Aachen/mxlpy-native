@@ -58,7 +58,7 @@ def _lib() -> ct.CDLL:
     lib = mxlpy_native.load()
     d, i, v = ct.c_double, ct.c_int, ct.c_void_p
     lib.mxn_da_forward.argtypes = [
-        *[v, v, v, i, i, _DP, i, i, _DP, _DP, i, _DP, i, _IP, _IP, i],
+        *[v, v, v, i, i, d, _DP, i, i, _DP, _DP, i, _DP, i, _IP, _IP, i],
         *[d, d, i, i, d, d, _DP, ct.POINTER(v)],
     ]
     lib.mxn_da_forward.restype = i
@@ -93,6 +93,7 @@ def test_gradient_matches_frozen_step_differences(method: str) -> None:
         None,
         _METHODS[method],
         2,
+        0.0,  # t0
         y0,
         3,
         2,

@@ -51,12 +51,12 @@
 typedef struct DaTape DaTape;
 
 /*
- * Integrates from t = 0 through n_seg segments (segment k ends at
+ * Integrates from t = t0 through n_seg segments (segment k ends at
  * seg_t_end[k] and uses the parameters seg_pars[k * n_pars ..]), carrying the
  * state across boundaries, and writes the targets at every data point into
  * out_pred (n_points x n_targets, point-major). A point on a segment boundary
  * belongs to the earlier segment; t_points must be ascending, within
- * [0, seg_t_end[n_seg - 1]].
+ * [t0, seg_t_end[n_seg - 1]].
  * Targets: target_kind[k] 0 = state target_index[k], 1 = derived target
  * target_index[k] (derived must then be set).
  * newton_scale (<= 0: 1) multiplies the solver's convergence tolerance of its
@@ -68,7 +68,7 @@ typedef struct DaTape DaTape;
  * Returns 0, a negative solver IDID or one of the DA_* codes.
  */
 int da_forward(intptr_t model, intptr_t jac, intptr_t derived, int method, int n_y,
-               const double *y0, int n_pars, int n_seg, const double *seg_t_end,
+               double t0, const double *y0, int n_pars, int n_seg, const double *seg_t_end,
                const double *seg_pars, int n_points, const double *t_points, int n_targets,
                const int *target_kind, const int *target_index, int n_derived, double rtol,
                double atol, int nmax, int options, double newton_scale, double max_tape_bytes,

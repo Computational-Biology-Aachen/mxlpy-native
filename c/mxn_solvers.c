@@ -28,7 +28,7 @@
 
 /* Bump whenever an exported signature or its meaning changes, together with ABI_VERSION
  * in mxlpy_native/__init__.py and the version MxlPy's Native integrator expects. */
-#define MXN_ABI_VERSION 11
+#define MXN_ABI_VERSION 12
 MXN_API int mxn_abi_version(void) { return MXN_ABI_VERSION; }
 
 extern int radau5_(integer *n, U_fp fcn, doublereal *x, doublereal *y, doublereal *xend, doublereal *h,
@@ -538,6 +538,9 @@ MXN_API int mxn_model_add(int n_y, int n_pars, intptr_t rhs, intptr_t jac, int n
     return ot_model_add(n_y, n_pars, rhs, jac, n_dir_p, dir_par, aug_direct, aug_general, n_link, link,
                         n_fns, fns, grads, n_derived, derived, derived_grad);
 }
+/* The adjoint RHS of a handle for taped runs (ABI 12): the discrete adjoint's
+ * adjoint(n, t, y, lam, p, dlam, dtheta) over all n_pars parameters. 0, or -1 if it isn't one. */
+MXN_API int mxn_model_set_vjp(int handle, intptr_t vjp) { return ot_model_set_vjp(handle, vjp); }
 MXN_API int mxn_model_remove(int handle) { return ot_model_remove(handle); }
 MXN_API void mxn_model_clear(void) { ot_model_clear(); }
 
@@ -556,6 +559,29 @@ MXN_API int mxn_run_tree(int n_handles, int *handles, int n_nodes, int *parent, 
                        op_code, op_flags, op_tau, op_iarg, op_darg, n_iargs, iargs, n_dargs, dargs, root_x,
                        root_p, root_S, root_P, root_offset, solver_id, rtol, atol, nmax, n_wrt);
 }
+/* A taped values-only run (ot_run_tree_taped, ABI 12): rows as mxn_run_tree's (S = P = 0),
+ * plus a tape for mxn_tree_backward until mxn_tape_free or the next taped run. op_flags
+ * carries OT_FLAG_TAPE (1) on every INTEGRATE / STEADY, op_tau moving-boundary rows. */
+MXN_API int mxn_run_tree_taped(int n_handles, int *handles, int n_nodes, int *parent, int *node_model,
+                               int *flags, int *op_start, int *op_count, int n_ops, int *op_code,
+                               int *op_flags, int *op_tau, int *op_iarg, int *op_darg, int n_iargs,
+                               int *iargs, int n_dargs, double *dargs, double *root_x, double *root_p,
+                               double *root_P, double *root_offset, int solver_id, double rtol,
+                               double atol, int nmax, int n_wrt, double max_tape_bytes) {
+    return ot_run_tree_taped(n_handles, handles, n_nodes, parent, node_model, flags, op_start, op_count,
+                             n_ops, op_code, op_flags, op_tau, op_iarg, op_darg, n_iargs, iargs, n_dargs,
+                             dargs, root_x, root_p, root_P, root_offset, solver_id, rtol, atol, nmax,
+                             n_wrt, max_tape_bytes);
+}
+/* The gradient of sum(row_cot * rows) of the taped run: dθ (n_wrt) and λ per root
+ * (ot_backward). 0 or an OT_* / solver code (a failed node: mxn_tape_failed_node). */
+MXN_API int mxn_tree_backward(const double *row_cot, double *out_grad, double *out_root_lam) {
+    return ot_backward_flat(row_cot, out_grad, out_root_lam);
+}
+MXN_API int mxn_tape_failed_node(void) { return ot_tape_failed_node_flat(); }
+MXN_API double mxn_tape_bytes(void) { return ot_tape_bytes_flat(); }
+MXN_API int mxn_tape_cot_len(void) { return ot_tape_cot_len_flat(); }
+MXN_API void mxn_tape_free(void) { ot_tape_free_flat(); }
 MXN_API int mxn_tree_rows(void) { return ot_result_rows(); }
 MXN_API int mxn_tree_x_len(void) { return ot_result_x_len(); }
 MXN_API int mxn_tree_p_len(void) { return ot_result_p_len(); }
@@ -623,13 +649,13 @@ MXN_API int mxn_adjoint_vjp(int n_y, double *y0, int n_pars, double *pars, int n
  * mxn_da_free releases the tape. Tapes are independent, but a forward solve uses the
  * solvers' global state, so only one runs at a time. */
 MXN_API int mxn_da_forward(intptr_t model, intptr_t jac, intptr_t derived, int method, int n_y,
-                           const double *y0, int n_pars, int n_seg, const double *seg_t_end,
+                           double t0, const double *y0, int n_pars, int n_seg, const double *seg_t_end,
                            const double *seg_pars, int n_points, const double *t_points,
                            int n_targets, const int *target_kind, const int *target_index,
                            int n_derived, double rtol, double atol, int nmax, int options,
                            double newton_scale, double max_tape_bytes, double *out_pred,
                            DaTape **out_tape) {
-    return da_forward(model, jac, derived, method, n_y, y0, n_pars, n_seg, seg_t_end, seg_pars,
+    return da_forward(model, jac, derived, method, n_y, t0, y0, n_pars, n_seg, seg_t_end, seg_pars,
                       n_points, t_points, n_targets, target_kind, target_index, n_derived, rtol,
                       atol, nmax, options, newton_scale, max_tape_bytes, out_pred, out_tape);
 }
