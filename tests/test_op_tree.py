@@ -3,9 +3,12 @@
 """mxl-solvers' op-tree conformance vectors through the compiled binding (MxlPy #296).
 
 The vectors in tests/vendor/conformance are vendored from mxl-solvers (its
-scripts/vendor.sh); their models (decay, conserved, growth) are written out here as ctypes
-callbacks: a right-hand side, its Jacobian, the augmented sensitivity system and SET's
-value functions with their gradients [d/dx, d/dp] per output.
+scripts/vendor.sh); their models (decay, conserved, growth, isomer) are written out here as
+ctypes callbacks: a right-hand side, its Jacobian, the augmented sensitivity system and SET's
+value functions with their gradients [d/dx, d/dp] per output. A vector with `models` uses
+several structures at once (each with its own directions): a node starts in its `model`, a
+`switch` op moves it to another, and every name resolves in the model current at its op,
+as tests/test_op_tree.c does.
 """
 
 from __future__ import annotations
@@ -30,8 +33,9 @@ _DP = ct.POINTER(ct.c_double)
 _FN = ct.CFUNCTYPE(None, ct.c_int, ct.c_double, _DP, _DP, _DP)
 
 OT = {"set": 0, "restart": 1, "integrate": 2, "steady": 3, "push": 4, "pop": 5, "emit": 6,
-      "emit_state": 7, "discard": 8}  # fmt: skip
+      "emit_state": 7, "discard": 8, "switch": 9}  # fmt: skip
 OT_OK, OT_SKIPPED = 0, 1
+OT_BAD_TREE = -102
 OT_NODE_RECORD, OT_NODE_CHECKPOINT = 1, 2
 
 Fn = "Callable[[int, float, Any, Any, Any], None]"
@@ -119,7 +123,36 @@ def _growth() -> Model:
     return Model(["x"], ["r"], rhs, None, {0: lambda y, p: [1.0]}, lambda p: [[0.0]], {})  # noqa: ARG005
 
 
-MODELS = {"decay": _decay, "conserved": _conserved, "growth": _growth}
+def _isomer() -> Model:
+    # x <-> y, v = k x - r y; variables [y, x] (y first), p = [r, k, x0]; y + x is conserved
+    def rhs(n: int, t: float, y: Any, f: Any, p: Any) -> None:  # noqa: ARG001
+        v = p[1] * y[1] - p[0] * y[0]
+        f[0] = v
+        f[1] = -v
+
+    def jac(n: int, t: float, y: Any, j: Any, p: Any) -> None:  # noqa: ARG001
+        j[0], j[1], j[2], j[3] = -p[0], p[0], p[1], -p[1]
+
+    def r_from_k(n: int, t: float, y: Any, o: Any, p: Any) -> None:  # noqa: ARG001
+        o[0] = p[1] / 2
+
+    def r_from_k_g(n: int, t: float, y: Any, out: Any, p: Any) -> None:  # noqa: ARG001
+        for i, v in enumerate([0, 0, 0, 0.5, 0]):  # [dy, dx, dr, dk, dx0]
+            out[i] = v
+
+    return Model(
+        ["y", "x"],
+        ["r", "k", "x0"],
+        rhs,
+        jac,
+        {0: lambda y, p: [-y[0], y[0]], 1: lambda y, p: [y[1], -y[1]]},  # noqa: ARG005
+        lambda p: [[-p[0], p[1]], [p[0], -p[1]]],
+        {"r_from_k": (r_from_k, r_from_k_g)},
+        link=[1.0, 1.0],
+    )
+
+
+MODELS = {"decay": _decay, "conserved": _conserved, "growth": _growth, "isomer": _isomer}
 
 
 def _augmented(m: Model, dir_par: list[int]) -> Callable[..., None]:
@@ -153,23 +186,73 @@ def _doubles(values: list[float]) -> ct.Array:
 @dataclass
 class Wire:
     parent: list[int] = field(default_factory=list)
+    node_model: list[int] = field(default_factory=list)  # start model of each node
+    end_model: list[int] = field(default_factory=list)
     flags: list[int] = field(default_factory=list)
     op_start: list[int] = field(default_factory=list)
     op_count: list[int] = field(default_factory=list)
     op_code: list[int] = field(default_factory=list)
+    op_model: list[int] = field(default_factory=list)  # the model each op runs in
     op_iarg: list[int] = field(default_factory=list)
     op_darg: list[int] = field(default_factory=list)
     iargs: list[int] = field(default_factory=list)
     dargs: list[float] = field(default_factory=list)
 
 
-def _encode(vec: dict[str, Any], m: Model) -> Wire:
-    var = {n: i for i, n in enumerate(m.variables)}
-    par = {n: i for i, n in enumerate(m.parameters)}
-    fn_idx = {n: i for i, n in enumerate(m.fns)}
+def _names(m: Model) -> tuple[dict[str, int], dict[str, int], dict[str, int]]:
+    return (
+        {n: i for i, n in enumerate(m.variables)},
+        {n: i for i, n in enumerate(m.parameters)},
+        {n: i for i, n in enumerate(m.fns)},
+    )
+
+
+def _encode_op(w: Wire, op: dict[str, Any], m: Model, model_idx: dict[str, int]) -> int | None:
+    """Lowers one op in model m; returns the model index a switch moves to (else None)."""
+    var, par, fn_idx = _names(m)
+    kind = op["op"]
+    w.op_code.append(OT[kind])
+    w.op_iarg.append(len(w.iargs))
+    w.op_darg.append(len(w.dargs))
+    if kind == "set":
+        w.iargs += [fn_idx.get(op["pre"], -1), fn_idx.get(op["post"], -1)]
+        for key, table in (("pre_params", par), ("pre_variables", var)):
+            w.iargs += [len(op[key]), *(table[n] for n in op[key])]
+        for key, table in (("params", par), ("variables", var)):
+            w.iargs += [len(op[key]), *(table[n] for n in op[key])]
+        for key, table in (("post_params", par), ("post_variables", var)):
+            w.iargs += [len(op[key]), *(table[n] for n in op[key])]
+        w.dargs += [*op["params"].values(), *op["variables"].values()]
+    elif kind == "integrate":
+        w.iargs.append(len(op["grid"]))
+        w.dargs += [op["t_end"], *op["grid"]]
+    elif kind == "steady":
+        w.iargs += [
+            0 if op["criterion"] == "windows" else 1,
+            int(op.get("rel_norm", 0)),
+            0 if op["sens"] == "ift" else 1,
+            int(op.get("rows", 1)),
+            int(op.get("at_end", 0)),
+        ]
+        w.dargs += [op.get("tol", 1e-6), op.get("t_max", 0.0)]
+    elif kind == "emit":
+        shift = op.get("shift")
+        w.dargs.append(math.nan if shift is None else shift)
+    elif kind == "switch":
+        # iargs [target, src_x..., src_p...], dargs [defaults..., default_rows flattened]
+        target = model_idx[op["model"]]
+        w.iargs += [target, *op["src_x"], *op["src_p"]]
+        w.dargs += [*op["defaults"], *(v for row in op.get("default_rows") or [] for v in row)]
+        return target
+    return None
+
+
+def _encode(vec: dict[str, Any], models: list[Model], model_idx: dict[str, int]) -> Wire:
     w = Wire()
     for node in vec["nodes"]:
+        cur = model_idx[node.get("model", vec["model"])]
         w.parent.append(node["parent"])
+        w.node_model.append(cur)
         w.flags.append(
             (OT_NODE_RECORD if node.get("record", True) else 0)
             | (OT_NODE_CHECKPOINT if node.get("checkpoint", False) else 0)
@@ -177,34 +260,11 @@ def _encode(vec: dict[str, Any], m: Model) -> Wire:
         w.op_start.append(len(w.op_code))
         w.op_count.append(len(node["ops"]))
         for op in node["ops"]:
-            kind = op["op"]
-            w.op_code.append(OT[kind])
-            w.op_iarg.append(len(w.iargs))
-            w.op_darg.append(len(w.dargs))
-            if kind == "set":
-                w.iargs += [fn_idx.get(op["pre"], -1), fn_idx.get(op["post"], -1)]
-                for key, table in (("pre_params", par), ("pre_variables", var)):
-                    w.iargs += [len(op[key]), *(table[n] for n in op[key])]
-                for key, table in (("params", par), ("variables", var)):
-                    w.iargs += [len(op[key]), *(table[n] for n in op[key])]
-                for key, table in (("post_params", par), ("post_variables", var)):
-                    w.iargs += [len(op[key]), *(table[n] for n in op[key])]
-                w.dargs += [*op["params"].values(), *op["variables"].values()]
-            elif kind == "integrate":
-                w.iargs.append(len(op["grid"]))
-                w.dargs += [op["t_end"], *op["grid"]]
-            elif kind == "steady":
-                w.iargs += [
-                    0 if op["criterion"] == "windows" else 1,
-                    int(op.get("rel_norm", 0)),
-                    0 if op["sens"] == "ift" else 1,
-                    int(op.get("rows", 1)),
-                    int(op.get("at_end", 0)),
-                ]
-                w.dargs += [op.get("tol", 1e-6), op.get("t_max", 0.0)]
-            elif kind == "emit":
-                shift = op.get("shift")
-                w.dargs.append(math.nan if shift is None else shift)
+            w.op_model.append(cur)
+            target = _encode_op(w, op, models[cur], model_idx)
+            if target is not None:
+                cur = target
+        w.end_model.append(cur)
     return w
 
 
@@ -212,53 +272,70 @@ def _close(got: float, want: float, rtol: float, atol: float) -> bool:
     return abs(got - want) <= rtol * abs(want) + atol
 
 
-def _run(vec: dict[str, Any], solver: int) -> None:  # noqa: C901, PLR0912, PLR0915
+def _addr(f: Any) -> int:
+    return ct.cast(f, ct.c_void_p).value or 0
+
+
+def _register(m: Model, dir_par: list[int], keep: list[Any]) -> int:
+    """Registers model m with its directions as a model handle (its callbacks kept alive)."""
     lib = mxlpy_native.load()
-    m = MODELS[vec["model"]]()
-    n_y, n_p = len(m.variables), len(m.parameters)
-    var = {n: i for i, n in enumerate(m.variables)}
-    par = {n: i for i, n in enumerate(m.parameters)}
-    wrt = [par[n] for n in vec["wrt"]]
-    dir_par = [par[n] for n in vec["directions"]]
-    n_wrt = len(wrt)
-    keep = []  # ctypes callbacks must outlive the run
     rhs, aug = _FN(m.rhs), _FN(_augmented(m, dir_par))
     jac = _FN(m.jac) if m.jac else None
     fns = [_FN(f) for f, _ in m.fns.values()]
     grads = [_FN(g) for _, g in m.fns.values()]
     keep += [rhs, aug, jac, *fns, *grads]
-
-    def addr(f: Any) -> int:
-        return ct.cast(f, ct.c_void_p).value or 0
-
-    fn_arr = (ct.c_ssize_t * max(len(fns), 1))(*(addr(f) for f in fns))
-    grad_arr = (ct.c_ssize_t * max(len(grads), 1))(*(addr(g) for g in grads))
+    fn_arr = (ct.c_ssize_t * max(len(fns), 1))(*(_addr(f) for f in fns))
+    grad_arr = (ct.c_ssize_t * max(len(grads), 1))(*(_addr(g) for g in grads))
+    keep += [fn_arr, grad_arr]
+    n_y = len(m.variables)
     lib.mxn_model_add.restype = ct.c_int
     lib.mxn_model_add.argtypes = [ct.c_int, ct.c_int, ct.c_ssize_t, ct.c_ssize_t, ct.c_int,
         ct.c_void_p, ct.c_ssize_t, ct.c_ssize_t, ct.c_int, ct.c_void_p, ct.c_int, ct.c_void_p,
         ct.c_void_p, ct.c_int, ct.c_ssize_t, ct.c_ssize_t]  # fmt: skip
-    handle = lib.mxn_model_add(
-        n_y, n_p, addr(rhs), addr(jac), len(dir_par), _ints(dir_par), addr(aug), addr(aug),
-        len(m.link) // n_y if m.link else 0, _doubles(m.link), len(fns), fn_arr, grad_arr,
-        0, 0, 0,
+    return lib.mxn_model_add(
+        n_y, len(m.parameters), _addr(rhs), _addr(jac), len(dir_par), _ints(dir_par),
+        _addr(aug), _addr(aug), len(m.link) // n_y if m.link else 0, _doubles(m.link),
+        len(fns), fn_arr, grad_arr, 0, 0, 0,
     )  # fmt: skip
-    assert handle >= 0
+
+
+def _run(vec: dict[str, Any], solver: int) -> None:  # noqa: C901, PLR0912, PLR0915
+    lib = mxlpy_native.load()
+    # every model the tree uses, with its own directions
+    spec = vec.get("models") or {vec["model"]: {"directions": vec["directions"]}}
+    names = list(spec)
+    model_idx = {n: i for i, n in enumerate(names)}
+    models = [MODELS[n]() for n in names]
+    wrt = vec["wrt"]  # by name: the columns are model independent
+    n_wrt = len(wrt)
+    keep: list[Any] = []  # ctypes callbacks must outlive the run
+    handles: list[int] = []
     try:
-        w = _encode(vec, m)
-        roots = vec["roots"]
-        root_x, root_p, root_dp, offs = [], [], [], []
-        for r in roots:
+        for n, m in zip(names, models, strict=True):
+            par = _names(m)[1]
+            handles.append(_register(m, [par[d] for d in spec[n]["directions"]], keep))
+            assert handles[-1] >= 0
+        w = _encode(vec, models, model_idx)
+        # roots: the i-th root node's start model; P seeded with the wrt selection
+        root_nodes = [k for k, p in enumerate(w.parent) if p < 0]
+        root_x, root_p, root_s, root_dp, offs = [], [], [], [], []
+        for r, k in zip(vec["roots"], root_nodes, strict=False):
+            m = models[w.node_model[k]]
+            var, par, _ = _names(m)
+            n_y, n_p = len(m.variables), len(m.parameters)
             x = [0.0] * n_y
             p = [0.0] * n_p
-            for k, v in r["x"].items():
-                x[var[k]] = v
-            for k, v in r["p"].items():
-                p[par[k]] = v
+            for name, v in r["x"].items():
+                x[var[name]] = v
+            for name, v in r["p"].items():
+                p[par[name]] = v
             pp = [0.0] * (n_wrt * n_p)
-            for q, i in enumerate(wrt):
-                pp[q * n_p + i] = 1.0
+            for q, name in enumerate(wrt):
+                if name in par:
+                    pp[q * n_p + par[name]] = 1.0
             root_x += x
             root_p += p
+            root_s += [0.0] * (n_wrt * n_y)
             root_dp += pp
             offs.append(r.get("offset", 0.0))
         n_nodes = len(w.parent)
@@ -266,15 +343,20 @@ def _run(vec: dict[str, Any], solver: int) -> None:  # noqa: C901, PLR0912, PLR0
             ct.c_int, *[ct.c_void_p] * 5, ct.c_int, ct.c_void_p, ct.c_int, *[ct.c_void_p] * 6,
             ct.c_int, ct.c_double, ct.c_double, ct.c_int, ct.c_int]  # fmt: skip
         rc = lib.mxn_run_tree(
-            1, _ints([handle]), n_nodes, _ints(w.parent), _ints([0] * n_nodes), _ints(w.flags),
-            _ints(w.op_start), _ints(w.op_count), len(w.op_code), _ints(w.op_code), None, None,
-            _ints(w.op_iarg), _ints(w.op_darg), len(w.iargs), _ints(w.iargs), len(w.dargs),
-            _doubles(w.dargs), _doubles(root_x), _doubles(root_p),
-            _doubles([0.0] * (n_wrt * len(root_x))), _doubles(root_dp), _doubles(offs), solver,
-            vec["solver_rtol"], vec["solver_atol"], 0, n_wrt,
+            len(handles), _ints(handles), n_nodes, _ints(w.parent), _ints(w.node_model),
+            _ints(w.flags), _ints(w.op_start), _ints(w.op_count), len(w.op_code),
+            _ints(w.op_code), None, None, _ints(w.op_iarg), _ints(w.op_darg), len(w.iargs),
+            _ints(w.iargs), len(w.dargs), _doubles(w.dargs), _doubles(root_x), _doubles(root_p),
+            _doubles(root_s), _doubles(root_dp), _doubles(offs), solver, vec["solver_rtol"],
+            vec["solver_atol"], 0, n_wrt,
         )  # fmt: skip
-        assert rc == 0
         exp = vec["expected"]
+        if exp.get("rc") is not None:
+            # a rejected tree: no status or rows to compare
+            assert exp["rc"] == "bad_tree", f"unknown expected rc {exp['rc']}"
+            assert rc == OT_BAD_TREE, f"rc {rc}, expected OT_BAD_TREE"
+            return
+        assert rc == 0
         rtol, atol = vec["rtol"], vec["atol"]
         status = (ct.c_int * n_nodes)()
         lib.mxn_tree_status(status)
@@ -283,23 +365,35 @@ def _run(vec: dict[str, Any], solver: int) -> None:  # noqa: C901, PLR0912, PLR0
             assert want_ok.get(s, status[k] < 0), f"node {k}: status {status[k]}, expected {s}"
         n_rows = lib.mxn_tree_rows()
         assert n_rows == len(exp["rows"])
+        x_len = lib.mxn_tree_x_len()  # each row has its op's model's n_y values
         node = (ct.c_int * max(n_rows, 1))()
+        op = (ct.c_int * max(n_rows, 1))()
         t_out = (ct.c_double * max(n_rows, 1))()
-        x_all = (ct.c_double * max(n_rows * n_y, 1))()
-        s_all = (ct.c_double * max(n_rows * n_y * n_wrt, 1))()
-        lib.mxn_tree_get_rows(node, None, t_out, None, x_all, None, s_all if n_wrt else None, None)
+        x_all = (ct.c_double * max(x_len, 1))()
+        s_all = (ct.c_double * max(x_len * n_wrt, 1))()
+        lib.mxn_tree_get_rows(node, op, t_out, None, x_all, None, s_all if n_wrt else None, None)
+        off = 0
         for r, row in enumerate(exp["rows"]):
+            # x and S by name in the model of the op that recorded the row
+            m = models[w.op_model[op[r]]]
+            var = _names(m)[0]
+            n_y = len(m.variables)
             assert node[r] == row["node"]
             assert _close(t_out[r], row["t"], 1e-12, 1e-12)
             for k, v in row["x"].items():
-                assert _close(x_all[r * n_y + var[k]], v, rtol, atol), f"row {r} {k}"
+                assert _close(x_all[off + var[k]], v, rtol, atol), f"row {r} {k}"
             for pk, sv in (row.get("S") or {}).items():
-                col = wrt.index(par[pk])
+                col = wrt.index(pk)
                 for k, v in sv.items():
-                    got = s_all[r * n_y * n_wrt + col * n_y + var[k]]
+                    got = s_all[off * n_wrt + col * n_y + var[k]]
                     assert _close(got, v, rtol, atol), f"row {r} d{k}/d{pk}"
+            off += n_y
+        assert off == x_len
         for cp in exp["checkpoints"]:
             k = cp["node"]
+            m = models[w.end_model[k]]  # a checkpoint is in its node's end model
+            var, par, _ = _names(m)
+            n_y, n_p = len(m.variables), len(m.parameters)
             cx = (ct.c_double * n_y)()
             cpp = (ct.c_double * n_p)()
             cs = (ct.c_double * max(n_wrt * n_y, 1))()
@@ -311,17 +405,18 @@ def _run(vec: dict[str, Any], solver: int) -> None:  # noqa: C901, PLR0912, PLR0
             for name, v in (cp.get("p") or {}).items():
                 assert _close(cpp[par[name]], v, rtol, atol)
             for pk, sv in (cp.get("S") or {}).items():
-                col = wrt.index(par[pk])
+                col = wrt.index(pk)
                 for name, v in sv.items():
                     assert _close(cs[col * n_y + var[name]], v, rtol, atol)
             for pk, sv in (cp.get("P") or {}).items():
-                col = wrt.index(par[pk])
+                col = wrt.index(pk)
                 for name, v in sv.items():
                     assert _close(cdp[col * n_p + par[name]], v, rtol, atol)
             assert _close(oc[0], cp["offset"], 1e-12, 1e-12)
     finally:
         lib.mxn_tree_free()
-        lib.mxn_model_remove(handle)
+        for h in handles:
+            lib.mxn_model_remove(h)
         del keep
 
 
@@ -333,7 +428,7 @@ CASES = [
 
 
 def test_vectors_vendored() -> None:
-    assert len(VECTORS) >= 11
+    assert len(VECTORS) >= 20
 
 
 @pytest.mark.parametrize(("path", "solver"), CASES)
