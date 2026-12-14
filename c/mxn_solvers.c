@@ -471,7 +471,8 @@ MXN_API int mxn_fit_init(int n_y, double *y0, int n_pars, double *pars, int n_th
  * one scenario tree over model handles (mxn_model_add), shared `from` prefixes run once per
  * evaluation. theta0 holds the start of the n_theta fitted values, theta_idx[model * n_theta
  * + r] their index in each model's parameters (-1: none), target_index[model * n_targets +
- * t] each target's state or derived output (-1: none); observations per node (obs_off /
+ * t] each target's state or derived output (-1: none), read in the model of the op that
+ * recorded the row (ABI 11: an OT_SWITCH changes it within a node); observations per node (obs_off /
  * obs_n, data_y target-major per node), op_flags / op_tau as mxn_run_tree's (NULL). Returns 0, -1 out of memory, -2 / -7 / -8 / -9 as
  * mxn_fit_init, -3 inconsistent, -5 derived targets of a model without derived functions.
  * mxn_fit_params then writes the n_theta fitted values. */
@@ -541,7 +542,10 @@ MXN_API int mxn_model_remove(int handle) { return ot_model_remove(handle); }
 MXN_API void mxn_model_clear(void) { ot_model_clear(); }
 
 /* Runs one scenario tree (ot_run_tree): 0, or an OT_* failure of the whole tree (-101 out of
- * memory, -102 a bad tree, -103 unsupported); per-node failures are in mxn_tree_status. */
+ * memory, -102 a bad tree, -103 unsupported); per-node failures are in mxn_tree_status.
+ * node_model[k] is node k's start model (ABI 11): an OT_SWITCH op moves a node to another
+ * handle, so each row has its op's model's n_y / n_pars and a checkpoint its node's end
+ * model's (op_tree.h ot_models_of). */
 MXN_API int mxn_run_tree(int n_handles, int *handles, int n_nodes, int *parent, int *node_model, int *flags,
                          int *op_start, int *op_count, int n_ops, int *op_code, int *op_flags, int *op_tau,
                          int *op_iarg, int *op_darg, int n_iargs, int *iargs, int n_dargs, double *dargs,
