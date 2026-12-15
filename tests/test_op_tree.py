@@ -503,6 +503,7 @@ def _run_adjoint(vec: dict[str, Any], solver: int) -> None:  # noqa: C901, PLR09
     n_wrt = len(wrt)
     keep: list[Any] = []
     handles: list[int] = []
+    tape = ct.c_int(-1)
     lib.mxn_model_set_vjp.argtypes = [ct.c_int, ct.c_ssize_t]
     try:
         for n, m in zip(names, models, strict=True):
@@ -538,16 +539,18 @@ def _run_adjoint(vec: dict[str, Any], solver: int) -> None:  # noqa: C901, PLR09
             root_m.append(m)
         lib.mxn_run_tree_taped.argtypes = [ct.c_int, ct.c_void_p, ct.c_int, *[ct.c_void_p] * 5,
             ct.c_int, *[ct.c_void_p] * 5, ct.c_int, ct.c_void_p, ct.c_int, *[ct.c_void_p] * 5,
-            ct.c_int, ct.c_double, ct.c_double, ct.c_int, ct.c_int, ct.c_double]  # fmt: skip
+            ct.c_int, ct.c_double, ct.c_double, ct.c_int, ct.c_int, ct.c_double,
+            ct.c_void_p]  # fmt: skip
         rc = lib.mxn_run_tree_taped(
             len(handles), _ints(handles), len(w.parent), _ints(w.parent), _ints(w.node_model),
             _ints(w.flags), _ints(w.op_start), _ints(w.op_count), len(w.op_code),
             _ints(w.op_code), _ints(flags), _ints(tau), _ints(w.op_iarg), _ints(w.op_darg),
             len(w.iargs), _ints(w.iargs), len(w.dargs), _doubles(w.dargs), _doubles(root_x),
             _doubles(root_p), _doubles(root_dp), None, solver, vec["solver_rtol"],
-            vec["solver_atol"], 0, n_wrt, 0.0,
+            vec["solver_atol"], 0, n_wrt, 0.0, ct.byref(tape),
         )  # fmt: skip
         assert rc == 0
+        assert tape.value >= 0
         exp = vec["expected"]
         n_rows = lib.mxn_tree_rows()
         assert n_rows == len(exp["rows"])
@@ -560,14 +563,14 @@ def _run_adjoint(vec: dict[str, Any], solver: int) -> None:  # noqa: C901, PLR09
             for k, v in c.items():
                 row[var[k]] = v
             cot += row  # no derived values here (_usable)
-        assert lib.mxn_tape_cot_len() == len(cot)
+        assert lib.mxn_tape_cot_len(tape) == len(cot)
         grad = (ct.c_double * max(n_wrt, 1))()
         lam = (ct.c_double * max(len(root_x), 1))()
-        lib.mxn_tree_backward.argtypes = [ct.c_void_p] * 3
-        rc = lib.mxn_tree_backward(_doubles(cot), grad, lam)
+        lib.mxn_tree_backward.argtypes = [ct.c_int, *[ct.c_void_p] * 3]
+        rc = lib.mxn_tree_backward(tape, _doubles(cot), grad, lam)
         if "backward" in exp:
             assert rc < 0
-            assert lib.mxn_tape_failed_node() == exp["backward"]["node"]
+            assert lib.mxn_tape_failed_node(tape) == exp["backward"]["node"]
             return
         assert rc == 0
         rtol, atol = vec["rtol"], vec["atol"]
@@ -580,7 +583,7 @@ def _run_adjoint(vec: dict[str, Any], solver: int) -> None:  # noqa: C901, PLR09
                 assert _close(lam[off + var[name]], v, rtol, atol), f"λ {name}"
             off += len(m.variables)
     finally:
-        lib.mxn_tape_free()
+        lib.mxn_tape_free(tape)
         lib.mxn_tree_free()
         for h in handles:
             lib.mxn_model_remove(h)

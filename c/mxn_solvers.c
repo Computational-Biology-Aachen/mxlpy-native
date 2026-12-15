@@ -28,7 +28,7 @@
 
 /* Bump whenever an exported signature or its meaning changes, together with ABI_VERSION
  * in mxlpy_native/__init__.py and the version MxlPy's Native integrator expects. */
-#define MXN_ABI_VERSION 12
+#define MXN_ABI_VERSION 13
 MXN_API int mxn_abi_version(void) { return MXN_ABI_VERSION; }
 
 extern int radau5_(integer *n, U_fp fcn, doublereal *x, doublereal *y, doublereal *xend, doublereal *h,
@@ -562,29 +562,33 @@ MXN_API int mxn_run_tree(int n_handles, int *handles, int n_nodes, int *parent, 
                        op_code, op_flags, op_tau, op_iarg, op_darg, n_iargs, iargs, n_dargs, dargs, root_x,
                        root_p, root_S, root_P, root_offset, solver_id, rtol, atol, nmax, n_wrt);
 }
-/* A taped values-only run (ot_run_tree_taped, ABI 12): rows as mxn_run_tree's (S = P = 0),
- * plus a tape for mxn_tree_backward until mxn_tape_free or the next taped run. op_flags
+/* A taped values-only run (ot_run_tree_taped, ABI 13): rows as mxn_run_tree's (S = P = 0),
+ * plus a tape whose id lands in *out_tape (-1: none; a run with failed nodes keeps it) for
+ * mxn_tree_backward until mxn_tape_free(id) or the removal of a handle it uses. Several
+ * tapes live at once; max_tape_bytes is the budget of all of them together. op_flags
  * carries OT_FLAG_TAPE (1) on every INTEGRATE / STEADY, op_tau moving-boundary rows. */
 MXN_API int mxn_run_tree_taped(int n_handles, int *handles, int n_nodes, int *parent, int *node_model,
                                int *flags, int *op_start, int *op_count, int n_ops, int *op_code,
                                int *op_flags, int *op_tau, int *op_iarg, int *op_darg, int n_iargs,
                                int *iargs, int n_dargs, double *dargs, double *root_x, double *root_p,
                                double *root_P, double *root_offset, int solver_id, double rtol,
-                               double atol, int nmax, int n_wrt, double max_tape_bytes) {
+                               double atol, int nmax, int n_wrt, double max_tape_bytes,
+                               int *out_tape) {
     return ot_run_tree_taped(n_handles, handles, n_nodes, parent, node_model, flags, op_start, op_count,
                              n_ops, op_code, op_flags, op_tau, op_iarg, op_darg, n_iargs, iargs, n_dargs,
                              dargs, root_x, root_p, root_P, root_offset, solver_id, rtol, atol, nmax,
-                             n_wrt, max_tape_bytes);
+                             n_wrt, max_tape_bytes, out_tape);
 }
-/* The gradient of sum(row_cot * rows) of the taped run: dθ (n_wrt) and λ per root
- * (ot_backward). 0 or an OT_* / solver code (a failed node: mxn_tape_failed_node). */
-MXN_API int mxn_tree_backward(const double *row_cot, double *out_grad, double *out_root_lam) {
-    return ot_backward_flat(row_cot, out_grad, out_root_lam);
+/* The gradient of sum(row_cot * rows) of taped run `tape`: dθ (n_wrt) and λ per root
+ * (ot_backward). 0 or an OT_* / solver code (a failed node: mxn_tape_failed_node); an
+ * unknown or freed id: OT_BAD_TREE (and -1 / 0 / 0 below; freeing it does nothing). */
+MXN_API int mxn_tree_backward(int tape, const double *row_cot, double *out_grad, double *out_root_lam) {
+    return ot_backward_flat(tape, row_cot, out_grad, out_root_lam);
 }
-MXN_API int mxn_tape_failed_node(void) { return ot_tape_failed_node_flat(); }
-MXN_API double mxn_tape_bytes(void) { return ot_tape_bytes_flat(); }
-MXN_API int mxn_tape_cot_len(void) { return ot_tape_cot_len_flat(); }
-MXN_API void mxn_tape_free(void) { ot_tape_free_flat(); }
+MXN_API int mxn_tape_failed_node(int tape) { return ot_tape_failed_node_flat(tape); }
+MXN_API double mxn_tape_bytes(int tape) { return ot_tape_bytes_flat(tape); }
+MXN_API int mxn_tape_cot_len(int tape) { return ot_tape_cot_len_flat(tape); }
+MXN_API void mxn_tape_free(int tape) { ot_tape_free_flat(tape); }
 MXN_API int mxn_tree_rows(void) { return ot_result_rows(); }
 MXN_API int mxn_tree_x_len(void) { return ot_result_x_len(); }
 MXN_API int mxn_tree_p_len(void) { return ot_result_p_len(); }
