@@ -473,7 +473,8 @@ MXN_API int mxn_fit_init(int n_y, double *y0, int n_pars, double *pars, int n_th
  * + r] their index in each model's parameters (-1: none), target_index[model * n_targets +
  * t] each target's state or derived output (-1: none), read in the model of the op that
  * recorded the row (ABI 11: an OT_SWITCH changes it within a node); observations per node (obs_off /
- * obs_n, data_y target-major per node), op_flags / op_tau as mxn_run_tree's. Returns 0, -1 out of memory, -2 / -7 / -8 / -9 as
+ * obs_n, data_y target-major per node), op_flags / op_tau as mxn_run_tree's (op_tau rows are
+ * exact at theta0 only: the tree's t_end don't follow theta). Returns 0, -1 out of memory, -2 / -7 / -8 / -9 as
  * mxn_fit_init, -3 inconsistent, -5 derived targets of a model without derived functions.
  * mxn_fit_params then writes the n_theta fitted values. */
 MXN_API int mxn_fit_init_tree(int n_handles, int *handles, int n_nodes, int *parent, int *node_model,
