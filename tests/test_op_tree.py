@@ -299,6 +299,18 @@ def _register(m: Model, dir_par: list[int], keep: list[Any]) -> int:
     )  # fmt: skip
 
 
+def _tau_rows(vec: dict[str, Any], w: Any) -> list[int]:
+    """Op_tau of the encoded tree: an integrate's `tau` rows appended to its dargs."""
+    tau = [-1] * len(w.op_code)
+    ops = [op for node in vec["nodes"] for op in node["ops"]]
+    for o, op in enumerate(ops):
+        if "tau" in op:
+            tau[o] = len(w.dargs)
+            for end in ("start", "end"):
+                w.dargs += [op["tau"][end].get(name, 0.0) for name in vec["wrt"]]
+    return tau
+
+
 def _run(vec: dict[str, Any], solver: int) -> None:  # noqa: C901, PLR0912, PLR0915
     lib = mxlpy_native.load()
     # every model the tree uses, with its own directions
@@ -316,6 +328,7 @@ def _run(vec: dict[str, Any], solver: int) -> None:  # noqa: C901, PLR0912, PLR0
             handles.append(_register(m, [par[d] for d in spec[n]["directions"]], keep))
             assert handles[-1] >= 0
         w = _encode(vec, models, model_idx)
+        tau = _tau_rows(vec, w)
         # roots: the i-th root node's start model; P seeded with the wrt selection
         root_nodes = [k for k, p in enumerate(w.parent) if p < 0]
         root_x, root_p, root_s, root_dp, offs = [], [], [], [], []
@@ -345,7 +358,7 @@ def _run(vec: dict[str, Any], solver: int) -> None:  # noqa: C901, PLR0912, PLR0
         rc = lib.mxn_run_tree(
             len(handles), _ints(handles), n_nodes, _ints(w.parent), _ints(w.node_model),
             _ints(w.flags), _ints(w.op_start), _ints(w.op_count), len(w.op_code),
-            _ints(w.op_code), None, None, _ints(w.op_iarg), _ints(w.op_darg), len(w.iargs),
+            _ints(w.op_code), None, _ints(tau), _ints(w.op_iarg), _ints(w.op_darg), len(w.iargs),
             _ints(w.iargs), len(w.dargs), _doubles(w.dargs), _doubles(root_x), _doubles(root_p),
             _doubles(root_s), _doubles(root_dp), _doubles(offs), solver, vec["solver_rtol"],
             vec["solver_atol"], 0, n_wrt,
@@ -503,13 +516,7 @@ def _run_adjoint(vec: dict[str, Any], solver: int) -> None:  # noqa: C901, PLR09
         w = _encode(vec, models, model_idx)
         # OT_FLAG_TAPE on every INTEGRATE / STEADY; tau rows after an integrate's dargs
         flags = [1 if c in (OT["integrate"], OT["steady"]) else 0 for c in w.op_code]
-        tau = [-1] * len(w.op_code)
-        ops = [op for node in vec["nodes"] for op in node["ops"]]
-        for o, op in enumerate(ops):
-            if "tau" in op:
-                tau[o] = len(w.dargs)
-                for end in ("start", "end"):
-                    w.dargs += [op["tau"][end].get(name, 0.0) for name in wrt]
+        tau = _tau_rows(vec, w)
         root_nodes = [k for k, p in enumerate(w.parent) if p < 0]
         root_x, root_p, root_dp, root_m = [], [], [], []
         for r, k in zip(vec["roots"], root_nodes, strict=True):
