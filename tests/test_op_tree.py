@@ -47,11 +47,14 @@ class Model:
     parameters: list[str]
     rhs: Callable[..., None]
     jac: Callable[..., None] | None
-    # d(rhs)/dp per direction parameter index -> list over states of fn(y, p)
-    dfdp: dict[int, Callable[[Any, Any], list[float]]]
-    jac_rows: Callable[[Any], list[list[float]]]  # J[i][j] = df_i/dx_j
+    # d(rhs)/dp per direction parameter index -> list over states of fn(t, y, p)
+    dfdp: dict[int, Callable[[float, Any, Any], list[float]]]
+    jac_rows: Callable[[float, Any, Any], list[list[float]]]  # J[i][j] = df_i/dx_j
     fns: dict[str, tuple[Callable[..., None], Callable[..., None]]]
     link: list[float] = field(default_factory=list)
+    # derived values by name, and all of them as (values, gradients [d/dx, d/dp], d/dt)
+    derived: list[str] = field(default_factory=list)
+    derived_fns: tuple[Callable[..., None], ...] = ()
 
 
 def _decay() -> Model:
@@ -76,8 +79,8 @@ def _decay() -> Model:
         ["k", "x0", "a"],
         rhs,
         jac,
-        {0: lambda y, p: [-y[0]]},  # noqa: ARG005
-        lambda p: [[-p[0]]],
+        {0: lambda t, y, p: [-y[0]]},  # noqa: ARG005
+        lambda t, y, p: [[-p[0]]],  # noqa: ARG005
         {
             "init": value(lambda y, p: p[1], [0, 0, 1, 0]),  # noqa: ARG005
             "double_k": value(lambda y, p: 2 * p[0], [0, 2, 0, 0]),  # noqa: ARG005
@@ -109,8 +112,8 @@ def _conserved() -> Model:
         ["kf", "kr", "A0", "B0"],
         rhs,
         jac,
-        {0: lambda y, p: [-y[0], y[0]], 1: lambda y, p: [y[1], -y[1]]},  # noqa: ARG005
-        lambda p: [[-p[0], p[1]], [p[0], -p[1]]],
+        {0: lambda t, y, p: [-y[0], y[0]], 1: lambda t, y, p: [y[1], -y[1]]},  # noqa: ARG005
+        lambda t, y, p: [[-p[0], p[1]], [p[0], -p[1]]],  # noqa: ARG005
         {"init": (init, init_g)},
         link=[1.0, 1.0],
     )
@@ -120,7 +123,7 @@ def _growth() -> Model:
     def rhs(n: int, t: float, y: Any, f: Any, p: Any) -> None:  # noqa: ARG001
         f[0] = p[0]
 
-    return Model(["x"], ["r"], rhs, None, {0: lambda y, p: [1.0]}, lambda p: [[0.0]], {})  # noqa: ARG005
+    return Model(["x"], ["r"], rhs, None, {0: lambda t, y, p: [1.0]}, lambda t, y, p: [[0.0]], {})  # noqa: ARG005
 
 
 def _isomer() -> Model:
@@ -145,14 +148,80 @@ def _isomer() -> Model:
         ["r", "k", "x0"],
         rhs,
         jac,
-        {0: lambda y, p: [-y[0], y[0]], 1: lambda y, p: [y[1], -y[1]]},  # noqa: ARG005
-        lambda p: [[-p[0], p[1]], [p[0], -p[1]]],
+        {0: lambda t, y, p: [-y[0], y[0]], 1: lambda t, y, p: [y[1], -y[1]]},  # noqa: ARG005
+        lambda t, y, p: [[-p[0], p[1]], [p[0], -p[1]]],  # noqa: ARG005
         {"r_from_k": (r_from_k, r_from_k_g)},
         link=[1.0, 1.0],
     )
 
 
-MODELS = {"decay": _decay, "conserved": _conserved, "growth": _growth, "isomer": _isomer}
+def _driven() -> Model:
+    # x' = b cos(w t) - k x: reads time; derived drive = b cos(w t), drive_x = drive x
+    def rhs(n: int, t: float, y: Any, f: Any, p: Any) -> None:  # noqa: ARG001
+        f[0] = p[1] * math.cos(p[2] * t) - p[0] * y[0]
+
+    def jac(n: int, t: float, y: Any, j: Any, p: Any) -> None:  # noqa: ARG001
+        j[0] = -p[0]
+
+    def derived(n: int, t: float, y: Any, o: Any, p: Any) -> None:  # noqa: ARG001
+        o[0] = p[1] * math.cos(p[2] * t)
+        o[1] = o[0] * y[0]
+
+    def derived_g(n: int, t: float, y: Any, g: Any, p: Any) -> None:  # noqa: ARG001
+        c, dw = math.cos(p[2] * t), -p[1] * t * math.sin(p[2] * t)
+        # [dx, dk, db, dw] per output
+        for i, v in enumerate([0, 0, c, dw, p[1] * c, 0, c * y[0], dw * y[0]]):
+            g[i] = v
+
+    def derived_dt(n: int, t: float, y: Any, o: Any, p: Any) -> None:  # noqa: ARG001
+        o[0] = -p[1] * p[2] * math.sin(p[2] * t)
+        o[1] = o[0] * y[0]
+
+    return Model(
+        ["x"],
+        ["k", "b", "w"],
+        rhs,
+        jac,
+        {
+            0: lambda t, y, p: [-y[0]],  # noqa: ARG005
+            1: lambda t, y, p: [math.cos(p[2] * t)],  # noqa: ARG005
+            2: lambda t, y, p: [-p[1] * t * math.sin(p[2] * t)],  # noqa: ARG005
+        },
+        lambda t, y, p: [[-p[0]]],  # noqa: ARG005
+        {},
+        derived=["drive", "drive_x"],
+        derived_fns=(derived, derived_g, derived_dt),
+    )
+
+
+def _separable() -> Model:
+    # x' = -k x^2 (1 + b sin(w t))
+    def rhs(n: int, t: float, y: Any, f: Any, p: Any) -> None:  # noqa: ARG001
+        f[0] = -p[0] * y[0] ** 2 * (1 + p[1] * math.sin(p[2] * t))
+
+    return Model(
+        ["x"],
+        ["k", "b", "w"],
+        rhs,
+        None,
+        {
+            0: lambda t, y, p: [-(y[0] ** 2) * (1 + p[1] * math.sin(p[2] * t))],
+            1: lambda t, y, p: [-p[0] * y[0] ** 2 * math.sin(p[2] * t)],
+            2: lambda t, y, p: [-p[0] * y[0] ** 2 * p[1] * t * math.cos(p[2] * t)],
+        },
+        lambda t, y, p: [[-2 * p[0] * y[0] * (1 + p[1] * math.sin(p[2] * t))]],
+        {},
+    )
+
+
+MODELS = {
+    "decay": _decay,
+    "conserved": _conserved,
+    "growth": _growth,
+    "isomer": _isomer,
+    "driven": _driven,
+    "separable": _separable,
+}
 
 
 def _augmented(m: Model, dir_par: list[int]) -> Callable[..., None]:
@@ -162,10 +231,12 @@ def _augmented(m: Model, dir_par: list[int]) -> Callable[..., None]:
 
     def aug(n_total: int, t: float, z: Any, out: Any, p: Any) -> None:
         m.rhs(n_y, t, z, out, p)
-        jrows = m.jac_rows(p)
+        jrows = m.jac_rows(t, z, p)
         for j in range(n_total // n_y - 1):
             s = [z[n_y * (1 + j) + i] for i in range(n_y)]
-            extra = m.dfdp[dir_par[j]](z, p) if j < len(dir_par) and dir_par[j] in m.dfdp else None
+            extra = (
+                m.dfdp[dir_par[j]](t, z, p) if j < len(dir_par) and dir_par[j] in m.dfdp else None
+            )
             for i in range(n_y):
                 v = sum(jrows[i][a] * s[a] for a in range(n_y))
                 if extra is not None:
@@ -287,16 +358,23 @@ def _register(m: Model, dir_par: list[int], keep: list[Any]) -> int:
     fn_arr = (ct.c_ssize_t * max(len(fns), 1))(*(_addr(f) for f in fns))
     grad_arr = (ct.c_ssize_t * max(len(grads), 1))(*(_addr(g) for g in grads))
     keep += [fn_arr, grad_arr]
+    derived = [_FN(f) for f in m.derived_fns]
+    keep += derived
+    d_fn, d_grad = (_addr(f) for f in derived[:2]) if derived else (0, 0)
     n_y = len(m.variables)
     lib.mxn_model_add.restype = ct.c_int
     lib.mxn_model_add.argtypes = [ct.c_int, ct.c_int, ct.c_ssize_t, ct.c_ssize_t, ct.c_int,
         ct.c_void_p, ct.c_ssize_t, ct.c_ssize_t, ct.c_int, ct.c_void_p, ct.c_int, ct.c_void_p,
         ct.c_void_p, ct.c_int, ct.c_ssize_t, ct.c_ssize_t]  # fmt: skip
-    return lib.mxn_model_add(
+    h = lib.mxn_model_add(
         n_y, len(m.parameters), _addr(rhs), _addr(jac), len(dir_par), _ints(dir_par),
         _addr(aug), _addr(aug), len(m.link) // n_y if m.link else 0, _doubles(m.link),
-        len(fns), fn_arr, grad_arr, 0, 0, 0,
+        len(fns), fn_arr, grad_arr, len(m.derived), d_fn, d_grad,
     )  # fmt: skip
+    if derived:
+        lib.mxn_model_set_derived_dt.argtypes = [ct.c_int, ct.c_ssize_t]
+        assert lib.mxn_model_set_derived_dt(h, _addr(derived[2])) == 0
+    return h
 
 
 def _tau_rows(vec: dict[str, Any], w: Any) -> list[int]:
@@ -306,7 +384,7 @@ def _tau_rows(vec: dict[str, Any], w: Any) -> list[int]:
     for o, op in enumerate(ops):
         if "tau" in op:
             tau[o] = len(w.dargs)
-            for end in ("start", "end"):
+            for end in ("start", "end", "offset"):
                 w.dargs += [op["tau"][end].get(name, 0.0) for name in vec["wrt"]]
     return tau
 
@@ -460,11 +538,11 @@ def _vjp(m: Model) -> Callable[..., None]:
     n_y, n_p = len(m.variables), len(m.parameters)
 
     def vjp(n: int, t: float, y: Any, lam: Any, p: Any, dlam: Any, dth: Any) -> None:  # noqa: ARG001, PLR0913, PLR0917
-        j = m.jac_rows(p)
+        j = m.jac_rows(t, y, p)
         for a in range(n_y):
             dlam[a] = -sum(j[i][a] * lam[i] for i in range(n_y))
         for q in range(n_p):
-            d = m.dfdp[q](y, p) if q in m.dfdp else [0.0] * n_y
+            d = m.dfdp[q](t, y, p) if q in m.dfdp else [0.0] * n_y
             dth[q] = -sum(lam[i] * d[i] for i in range(n_y))
 
     return vjp
@@ -474,7 +552,7 @@ def _jac_of(m: Model) -> Callable[..., None]:
     n_y = len(m.variables)
 
     def jac(n: int, t: float, y: Any, out: Any, p: Any) -> None:  # noqa: ARG001
-        j = m.jac_rows(p)
+        j = m.jac_rows(t, y, p)
         for a in range(n_y):
             for i in range(n_y):
                 out[a * n_y + i] = j[i][a]
@@ -483,11 +561,13 @@ def _jac_of(m: Model) -> Callable[..., None]:
 
 
 def _usable(vec: dict[str, Any]) -> bool:
-    """Vectors over this file's models without derived cotangents (MxlPy runs the rest)."""
+    """Vectors over this file's models and their derived values (MxlPy runs the rest)."""
     models = vec.get("models") or {vec["model"]: {}}
-    variables = {v for n in models if n in MODELS for v in MODELS[n]().variables}
+    known = {
+        v for n in models if n in MODELS for v in (*MODELS[n]().variables, *MODELS[n]().derived)
+    }
     return all(n in MODELS for n in models) and all(
-        k in variables for c in vec["cotangents"] for k in c
+        k in known for c in vec["cotangents"] for k in c
     )
 
 
@@ -558,11 +638,9 @@ def _run_adjoint(vec: dict[str, Any], solver: int) -> None:  # noqa: C901, PLR09
         lib.mxn_tree_get_rows(None, op, None, None, None, None, None, None)
         cot: list[float] = []
         for r, c in enumerate(vec["cotangents"]):
-            var = _names(models[w.op_model[op[r]]])[0]
-            row = [0.0] * len(var)
-            for k, v in c.items():
-                row[var[k]] = v
-            cot += row  # no derived values here (_usable)
+            mo = models[w.op_model[op[r]]]
+            slots = [*mo.variables, *mo.derived]
+            cot += [c.get(k, 0.0) for k in slots]
         assert lib.mxn_tape_cot_len(tape) == len(cot)
         grad = (ct.c_double * max(n_wrt, 1))()
         lam = (ct.c_double * max(len(root_x), 1))()

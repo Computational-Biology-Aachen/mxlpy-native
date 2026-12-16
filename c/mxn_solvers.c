@@ -28,7 +28,7 @@
 
 /* Bump whenever an exported signature or its meaning changes, together with ABI_VERSION
  * in mxlpy_native/__init__.py and the version MxlPy's Native integrator expects. */
-#define MXN_ABI_VERSION 13
+#define MXN_ABI_VERSION 14
 MXN_API int mxn_abi_version(void) { return MXN_ABI_VERSION; }
 
 extern int radau5_(integer *n, U_fp fcn, doublereal *x, doublereal *y, doublereal *xend, doublereal *h,
@@ -474,7 +474,8 @@ MXN_API int mxn_fit_init(int n_y, double *y0, int n_pars, double *pars, int n_th
  * t] each target's state or derived output (-1: none), read in the model of the op that
  * recorded the row (ABI 11: an OT_SWITCH changes it within a node); observations per node (obs_off /
  * obs_n, data_y target-major per node), op_flags / op_tau as mxn_run_tree's (op_tau rows are
- * exact at theta0 only: the tree's t_end don't follow theta). Returns 0, -1 out of memory, -2 / -7 / -8 / -9 as
+ * exact at theta0 only: the tree's t_end don't follow theta; their dO is refused, -3, with
+ * derived targets). Returns 0, -1 out of memory, -2 / -7 / -8 / -9 as
  * mxn_fit_init, -3 inconsistent, -5 derived targets of a model without derived functions.
  * mxn_fit_params then writes the n_theta fitted values. */
 MXN_API int mxn_fit_init_tree(int n_handles, int *handles, int n_nodes, int *parent, int *node_model,
@@ -542,6 +543,12 @@ MXN_API int mxn_model_add(int n_y, int n_pars, intptr_t rhs, intptr_t jac, int n
 /* The adjoint RHS of a handle for taped runs (ABI 12): the discrete adjoint's
  * adjoint(n, t, y, lam, p, dlam, dtheta) over all n_pars parameters. 0, or -1 if it isn't one. */
 MXN_API int mxn_model_set_vjp(int handle, intptr_t vjp) { return ot_model_set_vjp(handle, vjp); }
+/* d(derived)/dt of a handle for taped runs (ABI 14), n_derived outputs; 0: no derived value
+ * reads time. The backward adds -dO sum(cotangent * d(derived)/dt) where op_tau has a moving
+ * output offset. 0, or -1 if it isn't a handle. */
+MXN_API int mxn_model_set_derived_dt(int handle, intptr_t derived_dt) {
+    return ot_model_set_derived_dt(handle, derived_dt);
+}
 MXN_API int mxn_model_remove(int handle) { return ot_model_remove(handle); }
 MXN_API void mxn_model_clear(void) { ot_model_clear(); }
 
@@ -550,8 +557,8 @@ MXN_API void mxn_model_clear(void) { ot_model_clear(); }
  * node_model[k] is node k's start model (ABI 11): an OT_SWITCH op moves a node to another
  * handle, so each row has its op's model's n_y / n_pars and a checkpoint its node's end
  * model's (op_tree.h ot_models_of). op_flags NULL; op_tau NULL or, per INTEGRATE, an
- * offset into dargs of its moving step boundary's dτ_start/dθ and dτ_end/dθ rows (2 n_wrt
- * doubles; 0.15.0, older versions return -103 for any). */
+ * offset into dargs of 3 n_wrt doubles (ABI 14): its moving step boundary's dτ_start/dθ and
+ * dτ_end/dθ on the run's clock, and dO/dθ of the run's start on the output clock. */
 MXN_API int mxn_run_tree(int n_handles, int *handles, int n_nodes, int *parent, int *node_model, int *flags,
                          int *op_start, int *op_count, int n_ops, int *op_code, int *op_flags, int *op_tau,
                          int *op_iarg, int *op_darg, int n_iargs, int *iargs, int n_dargs, double *dargs,
