@@ -607,8 +607,8 @@ MXN_API int mxn_model_set_derived_dt(int handle, intptr_t derived_dt) {
 /* The events of a handle (ABI 17, OtEvents in op_tree.h; events.h has the rules): op trees and
  * mxn_integrate_events run them. fns: 14 functions, 0 for one that is missing: roots, d roots,
  * roots_dt, trigger, d trigger, trigger_dt, condition, delay, d delay, delay_dt, priority,
- * assignments, d assignments, assignments_dt (d: the gradient [d/dx, d/dp] per output; unused,
- * with the _dt ones, until events have derivatives). reads_start / reads may be NULL. n_events
+ * assignments, d assignments, assignments_dt (d: the gradient [d/dx, d/dp] per output, needed,
+ * with the _dt ones, by sensitivities only; those of the trigger are unused). reads_start / reads may be NULL. n_events
  * = 0 removes them. 0, -1 for no handle or out of memory, -2 invalid. */
 MXN_API int mxn_model_set_events(int handle, int n_events, const int *flags, int n_roots,
                                  const int *root_event, const int *root_flags, const int *assign_start,
@@ -781,7 +781,7 @@ MXN_API void PyInit__solvers(void) {}
  * yourself. 0 if out of memory or handle isn't one. */
 MXN_API intptr_t mxn_event_state_new(int handle) {
     const OtModel *M = ot_model_get(handle);
-    return M ? (intptr_t)ot_event_state_new(M) : 0;
+    return M ? (intptr_t)ot_event_state_new(M, 0) : 0;
 }
 MXN_API void mxn_event_state_free(intptr_t state) { ot_event_state_free((OtEventState *)state); }
 /* The state as doubles (ot_event_state_get / _set in events.h have the layout). */
@@ -841,7 +841,8 @@ MXN_API int mxn_integrate_events(int handle, intptr_t state, int method, int reu
     g_event_n_y = M->n_y;
     g_event_n_pars = M->n_pars;
     const int rc = ot_integrate_events(M, (OtEventState *)state, solve_stretch, &S, rtol, t_out[0],
-                                       t_out[n_out - 1], y, pars, n_out, t_out, &g_event_rows);
+                                       t_out[n_out - 1], y, pars, n_out, t_out, &g_event_rows,
+                                       NULL);
     free(S.rows);
     if (rc < 0) {
         ot_event_rows_free(&g_event_rows);

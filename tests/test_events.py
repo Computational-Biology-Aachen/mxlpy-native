@@ -29,6 +29,8 @@ VECTORS = [
     for p in sorted((Path(__file__).parent / "vendor/conformance/events").glob("*.json"))
     if p.stem != "event_limit"
 ]
+# Values only here: a vector whose derivatives fail has no values to compare
+VECTORS = [v for v in VECTORS if not {"grazing", "tied"} & set(v["expected"]["codes"].values())]
 _DP = ct.POINTER(ct.c_double)
 _FN = ct.CFUNCTYPE(None, ct.c_int, ct.c_double, _DP, _DP, _DP)
 _P = ct.c_void_p
