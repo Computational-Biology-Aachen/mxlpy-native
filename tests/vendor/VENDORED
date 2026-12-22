@@ -1,4 +1,4 @@
-# Vendored from https://github.com/Computational-Biology-Aachen/mxl-solvers at 54d1c95930e97f9c74906af41e81ea5cda2a771d.
+# Vendored from https://github.com/Computational-Biology-Aachen/mxl-solvers at 3c67d4d41f6b351264021161b0d441b41a6c438f.
 # Don't edit these files here: change mxl-solvers, then re-run its scripts/vendor.sh.
 e07eddcff5f91890dfc380125ad8f65e79ac7b4dfde0c647e75761bbbdc98752  conformance/adjoint/adjoint_decay_rows.json
 2b29f996fa61ec3379e25548ec3af74c4cf74417d7cfdea34f9146760f6bd935  conformance/adjoint/adjoint_emit_state_derived.json

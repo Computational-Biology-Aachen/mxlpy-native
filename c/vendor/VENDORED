@@ -1,4 +1,4 @@
-# Vendored from https://github.com/Computational-Biology-Aachen/mxl-solvers at 54d1c95930e97f9c74906af41e81ea5cda2a771d.
+# Vendored from https://github.com/Computational-Biology-Aachen/mxl-solvers at 3c67d4d41f6b351264021161b0d441b41a6c438f.
 # Don't edit these files here: change mxl-solvers, then re-run its scripts/vendor.sh.
 da5d9b896c422aa002b6d8fc3c7003a6e6345454afd700ae65fa3cd944ab12e5  radau5.c
 8d2173c6ae898e77a71c2dc52e027ce2b6185d91170bd5f031b185aff6e1d354  dc_decsol.c
@@ -34,7 +34,7 @@ d8783ff17f2d07f31aa34d02580cc51745638ee95aa1253b100a3e90f44a8432  op_tree_host.c
 c618f206fb5262044ce8ef631764b5b59a8a482ecb14d35c04045ae1596c23f8  fit_tree.c
 f3b4edafa61976fd1f0dfac1eb7fe7cd98ae294e5d67df4b1be83cbf8373acff  fit_tree.h
 8dbcf6c4479852585a8e2ed3f33cd993b56bc24d68a3cbe8efc1f530c30f1187  interrupt.h
-1a073517798fd337c5bb587c3f1aa23718bebce03dd94b9ae1952bcc0ac65fd5  events.c
+f0bdece2edbffcfcf4297fc97a4edddeb9871ff86d7a1a00c0e08f4b19a77908  events.c
 fa6003851cde7fd4f69cf372ad0a3d53d7360f4c320e3e9bdc5c75e55b8efecd  events.h
 ff75fd1fbd97f5f3782ac06d9fff9195d0df4d037e101b67d5e7768396a483bb  sundials/include/cvodes/cvodes.h
 729f97a879f07ae80c3acb07f2257bb046d0f5fa60afe3342399c279571c0dd6  sundials/include/cvodes/cvodes_diag.h
