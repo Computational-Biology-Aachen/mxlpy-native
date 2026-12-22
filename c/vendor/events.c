@@ -249,6 +249,7 @@ typedef struct {
   /* scratch */
   double *r_t, *r_lo, *r_mid, *trig, *trig_w, *cond, *x_w, *x_mid;
   double *trig0; /* the triggers before the instant's executions */
+  double *cond0; /* and the conditions there, then or one window later */
 } Run;
 
 /* The window at t after a step h (events.h). */
@@ -607,8 +608,8 @@ static int assign_values(Run *R, int e, const double *values) {
 }
 
 /* The conditions now. An event that fired may sit a hair short of its exact condition: for it
- * the condition one window later counts, and else it holds until an assignment moves its trigger
- * back from the side it fired to. */
+ * the condition one window later counts. Where even that was false when it fired, the event
+ * holds until an assignment moves its trigger back from the side it fired to. */
 static void conditions(Run *R, const int *firing, int *now) {
   const OtEvents *E = R->E;
   int any = 0;
@@ -622,8 +623,8 @@ static void conditions(Run *R, const int *firing, int *now) {
   E->trigger.fn(R->n_y, R->t, R->x, R->trig, R->p);
   for (int e = 0; e < R->ne; e++)
     if (firing[e])
-      now[e] = R->cond[e] != 0.0 ||
-               (sgn(R->trig0[e]) != firing[e] && !(firing[e] * (R->trig[e] - R->trig0[e]) < 0.0));
+      now[e] = now[e] || R->cond[e] != 0.0 ||
+               (R->cond0[e] == 0.0 && sgn(R->trig0[e]) != firing[e] && !(firing[e] * (R->trig[e] - R->trig0[e]) < 0.0));
 }
 
 /* The queue entry that runs next: highest priority, none last, then declaration order. */
@@ -770,6 +771,9 @@ static void forget_ahead(Run *R, const double *before) {
 static int fire(Run *R, const int *firing) {
   int rc, jumped = 0;
   R->E->trigger.fn(R->n_y, R->t, R->x, R->trig0, R->p);
+  R->E->condition(R->n_y, R->t, R->x, R->cond0, R->p);
+  R->E->condition(R->n_y, R->t + window(R, R->t), R->x, R->cond, R->p);
+  for (int e = 0; e < R->ne; e++) R->cond0[e] = R->cond0[e] != 0.0 || R->cond[e] != 0.0;
   const int both = R->rows && (R->rows->both || R->n_grid < 0);
   if (both) {
     if ((rc = R->n_grid < 0 ? 0 : rows_until(R, R->t, R->x, NULL)) != 0) return rc;
@@ -832,7 +836,7 @@ int ot_integrate_events(const OtModel *M, OtEventState *st, OtSolveFn solve, voi
   R.t = t0, R.x = x;
   R.rows = rows, R.n_grid = n_grid, R.grid = grid, R.snap = -1, R.row0 = rows ? rows->n : 0;
   const int n = R.n_y, ne = R.ne, nr = R.nr;
-  double *d = (double *)calloc(nz(R.n_pars + 4 * n + 3 * nr + 4 * ne), sizeof(double));
+  double *d = (double *)calloc(nz(R.n_pars + 4 * n + 3 * nr + 5 * ne), sizeof(double));
   int *iw = (int *)calloc(nz(nr + 2 * ne), sizeof(int));
   int rc = 0;
   if (!d || !iw) {
@@ -851,6 +855,7 @@ int ot_integrate_events(const OtModel *M, OtEventState *st, OtSolveFn solve, voi
   R.trig_w = R.trig + ne;
   R.cond = R.trig_w + ne;
   R.trig0 = R.cond + ne;
+  R.cond0 = R.trig0 + ne;
   R.rside = iw;
   R.tside = R.rside + nr;
   R.hit = R.tside + ne;

@@ -16,8 +16,8 @@
  *     then the fired events by priority (re-evaluated after every execution; none: last;
  *     declaration order). After each execution, an event whose condition turned true is queued
  *     too, a queued OT_EV_NOT_PERSISTENT one whose condition turned false is dropped. An event
- *     that fired counts by its condition one window later (`time > 1` is false at 1 itself), or
- *     as true until an assignment moves its trigger back.
+ *     that fired counts by its condition one window later (`time > 1` is false at 1 itself); if
+ *     that is false too when it fires, as true until an assignment moves its trigger back.
  *   - Integrating on: an event whose condition is true now and wasn't at the end of the last
  *     integration with the same state (the caller changed x or p) fires at the start.
  *   - Rows: a grid time from one window before an event on gets the state after it.
