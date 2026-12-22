@@ -5,11 +5,13 @@
  * vendor/SUNDIALS-LICENCE.txt). RADAU5 and this file keep global state, so only one solve
  * can run at a time in a process. */
 #include "discrete_adjoint.h"
+#include "events.h"
 #include "f2c.h"
 #include "finite_jacobian.h"
 #include "interrupt.h"
 #include "lsoda.h"
 #include "op_tree.h"
+#include "solver_common.h"
 #include <cvodes/cvodes.h>
 #include <nvector/nvector_serial.h>
 #include <sunlinsol/sunlinsol_dense.h>
@@ -29,7 +31,7 @@
 
 /* Bump whenever an exported signature or its meaning changes, together with ABI_VERSION
  * in mxlpy_native/__init__.py and the version MxlPy's Native integrator expects. */
-#define MXN_ABI_VERSION 16
+#define MXN_ABI_VERSION 17
 MXN_API int mxn_abi_version(void) { return MXN_ABI_VERSION; }
 
 /* The address of the interrupt flag (ABI 16, interrupt.h): writing a nonzero value from another
@@ -47,7 +49,6 @@ extern int radau5_(integer *n, U_fp fcn, doublereal *x, doublereal *y, doublerea
 extern doublereal contr5_(integer *i, doublereal *x, doublereal *cont, integer *lrc);
 extern double radau5_jac_growth;
 
-typedef void (*ModelFn)(int, double, double *, double *, double *);
 static ModelFn g_model;
 /* The model's Jacobian df/dy (ModelFn signature, n x n column-major), NULL = the solvers'
  * finite differences. Called through finite_jacobian, which differences its non-finite columns. */
@@ -102,9 +103,20 @@ static int no_mas(void) { return 0; }
 
 static double g_dir; /* direction of integration, +1 or -1 */
 
+/* The solvers' continuous output as the step hook's (solver_common.h, set by
+ * mxn_integrate_events only). */
+typedef struct {
+    doublereal *cont;
+    integer *lrc, n;
+} RadauDense;
+static void radau_dense(double t, double *out, void *ctx) {
+    RadauDense *d = ctx;
+    for (integer i = 1; i <= d->n; i++) out[i - 1] = contr5_(&i, &t, d->cont, d->lrc);
+}
+
 static int solout(integer *nr, doublereal *xold, doublereal *x, doublereal *y, doublereal *cont, integer *lrc,
                   integer *n, doublereal *rpar, integer *ipar, integer *irtrn) {
-    (void)xold; (void)rpar; (void)ipar;
+    (void)rpar; (void)ipar;
     *irtrn = mxs_interrupt ? -1 : 1; /* < 0 stops RADAU5 with IDID = 2 */
     while (g_next < g_n_out && (g_t_out[g_next] - *x) * g_dir <= 0) {
         double *row = g_y_out + (size_t)g_next * (size_t)*n;
@@ -116,6 +128,10 @@ static int solout(integer *nr, doublereal *xold, doublereal *x, doublereal *y, d
             for (integer i = 1; i <= *n; i++) row[i - 1] = contr5_(&i, &s, cont, lrc);
         }
         g_next++;
+    }
+    if (step_hook && *nr >= 2) {
+        RadauDense d = {cont, lrc, *n};
+        if (call_step_hook(*xold, *x, y, radau_dense, &d)) *irtrn = -1;
     }
     return 0;
 }
@@ -164,7 +180,7 @@ MXN_API int mxn_radau(int n, double *y, double *pars, intptr_t jac, double rtol,
             (U_fp)no_mas, &imas, &mlmas, &mumas, (U_fp)solout, &iout, work, &lwork, iwork, &liwork, pars, &ipar, &idid);
     free(work);
     free(iwork);
-    if (idid == 2) return MXS_INTERRUPTED;
+    if (idid == 2) return hook_stopped() ? MXS_HOOK_STOP : MXS_INTERRUPTED;
     /* the last step's x + (xend - x) can round to an ulp short of xend: y is the state there */
     for (; idid == 1 && g_next < n_out; g_next++)
         memcpy(y_out + (size_t)g_next * (size_t)n, y, (size_t)n * sizeof(double));
@@ -177,6 +193,16 @@ MXN_API int mxn_radau(int n, double *y, double *pars, intptr_t jac, double rtol,
 }
 
 static void lsoda_fcn(int *n, double *t, double *y, double *dydt) { g_model(*n, *t, y, dydt, g_pars); }
+
+typedef struct {
+    double *rwork;
+    lsoda_common_struct_t *S;
+} LsodaDense;
+static void lsoda_dense(double t, double *out, void *ctx) {
+    LsodaDense *d = ctx;
+    int iflag = 0;
+    lsoda_intdy(t, 0, d->rwork, out, &iflag, d->S);
+}
 
 static void lsoda_jac(int *n, double *t, double *y, int *ml, int *mu, double *pd, int *nrowpd) {
     (void)ml; (void)mu; (void)nrowpd; /* full Jacobian: nrowpd == n */
@@ -222,6 +248,7 @@ MXN_API int mxn_lsoda(int n, double *y, double *pars, intptr_t jac, double rtol,
             break;
         }
         double tout = t_end;
+        const double t_old = t;
         lsoda(lsoda_fcn, n, y, &t, &tout, 1, &rtol, &atol, &itask, &istate, &iopt, rwork, lrw, iwork, liw,
               jac ? lsoda_jac : NULL, jac ? 1 : 2, &S);
         if (istate < 0) break;
@@ -231,6 +258,8 @@ MXN_API int mxn_lsoda(int n, double *y, double *pars, intptr_t jac, double rtol,
             if (t_out[k] == t) memcpy(row, y, (size_t)n * sizeof(double));
             else lsoda_intdy(t_out[k], 0, rwork, row, &iflag, &S);
         }
+        LsodaDense d = {rwork, &S};
+        if (call_step_hook(t_old, t, y, lsoda_dense, &d)) break;
         if (iwork[10] > nmax) istate = -1; /* IWORK(11): steps so far */
         /* |h| below the spacing of doubles at t: LSODA only warns (MXHNIL = 10 times). */
         else if (S.nhnil >= 10) istate = -7;
@@ -250,6 +279,16 @@ static int cvode_jac(sunrealtype t, N_Vector y, N_Vector fy, SUNMatrix J, void *
     finite_jacobian(g_model, g_jac, (int)N_VGetLength(y), t, N_VGetArrayPointer(y), SM_DATA_D(J),
                     g_pars); /* column-major */
     return 0;
+}
+
+typedef struct {
+    void *mem;
+    N_Vector tmp;
+} CvodeDense;
+static void cvode_dense(double t, double *out, void *ctx) {
+    CvodeDense *d = ctx;
+    CVodeGetDky(d->mem, t, 0, d->tmp);
+    memcpy(out, N_VGetArrayPointer(d->tmp), (size_t)N_VGetLength(d->tmp) * sizeof(double));
 }
 
 static int cvode_rhs(sunrealtype t, N_Vector y, N_Vector dydt, void *user_data) {
@@ -325,6 +364,7 @@ MXN_API int mxn_cvode(int n, double *y, double *pars, intptr_t jac, double rtol,
             flag = CV_TOO_MUCH_WORK;
             break;
         }
+        const double t_old = t;
         flag = CVode(mem, t_end, v, &t, CV_ONE_STEP);
         if (flag < 0) break;
         for (; k < n_out && (t_out[k] - t) * dir <= 0; k++) {
@@ -336,6 +376,8 @@ MXN_API int mxn_cvode(int n, double *y, double *pars, intptr_t jac, double rtol,
                 memcpy(dst, N_VGetArrayPointer(row), (size_t)n * sizeof(double));
             }
         }
+        CvodeDense d = {mem, row};
+        if (call_step_hook(t_old, t, y, cvode_dense, &d)) break;
         double h = 0;
         CVodeGetLastStep(mem, &h);
         if (fabs(h) <= 4 * DBL_EPSILON * fabs(t) && ++tiny_steps >= 10) flag = MXN_CVODE_STALLED;
@@ -365,16 +407,10 @@ MXN_API int mxn_cvode(int n, double *y, double *pars, intptr_t jac, double rtol,
  * sensitivity solve failed, sensitivity convergence failures, also on failure. Returns 1, or
  * CVODES' negative flag (as mxn_cvode, plus -41 .. -44 for a failing sensitivity RHS), -98
  * stalled, -99 out of memory or a non-finite result. */
-/* mxl-solvers' cvodes_wrapper.c and solver_common.c (declared here: their headers repeat the
- * ModelFn typedef) */
+/* mxl-solvers' cvodes_wrapper.c */
 int run_cvode_sens(int n_y, int n_s, ModelFn f, ModelFn jac, ModelFn aug, int ism, int adams, double t_start,
                    double t_end, double *y_aug, double *rpar, double rtol, double atol, double h_init, int nmax,
                    double *stats);
-void init_output(int capacity, int dim);
-void set_output_grid(const double *t, int n);
-int get_out_n(void);
-double *get_out_y(void);
-void free_output(void);
 
 MXN_API int mxn_cvode_sens(intptr_t model, intptr_t jac, intptr_t augmented, int n_y, int n_s, double *y_aug,
                            double *pars, double rtol, double atol, int nmax, int adams, int ism, int n_out,
@@ -568,6 +604,24 @@ MXN_API int mxn_model_set_vjp(int handle, intptr_t vjp) { return ot_model_set_vj
 MXN_API int mxn_model_set_derived_dt(int handle, intptr_t derived_dt) {
     return ot_model_set_derived_dt(handle, derived_dt);
 }
+/* The events of a handle (ABI 17, OtEvents in op_tree.h; events.h has the rules): op trees and
+ * mxn_integrate_events run them. fns: 14 functions, 0 for one that is missing: roots, d roots,
+ * roots_dt, trigger, d trigger, trigger_dt, condition, delay, d delay, delay_dt, priority,
+ * assignments, d assignments, assignments_dt (d: the gradient [d/dx, d/dp] per output; unused,
+ * with the _dt ones, until events have derivatives). reads_start / reads may be NULL. n_events
+ * = 0 removes them. 0, -1 for no handle or out of memory, -2 invalid. */
+MXN_API int mxn_model_set_events(int handle, int n_events, const int *flags, int n_roots,
+                                 const int *root_event, const int *root_flags, const int *assign_start,
+                                 const int *target, const int *reads_start, const int *reads,
+                                 const intptr_t *fns) {
+    if (n_events == 0) return ot_model_set_events(handle, NULL);
+    DerivedFn f[14];
+    for (int i = 0; i < 14; i++) f[i] = (DerivedFn)fns[i];
+    const OtEvents ev = {n_events, flags, n_roots, root_event, root_flags, {f[0], f[1]}, f[2],
+                         {f[3], f[4]}, f[5], f[6], {f[7], f[8]}, f[9], f[10],
+                         assign_start, target, {f[11], f[12]}, f[13], reads_start, reads};
+    return ot_model_set_events(handle, &ev);
+}
 MXN_API int mxn_model_remove(int handle) { return ot_model_remove(handle); }
 MXN_API void mxn_model_clear(void) { ot_model_clear(); }
 
@@ -718,3 +772,91 @@ double mxn_pow(double a, double b) { return pow(a, b); }
  * insist on this symbol. It's never imported. */
 MXN_API void PyInit__solvers(void) {}
 #endif
+
+/* ------------------------------------------------------------------ */
+/* One integration with events (events.h, ABI 17)                      */
+/* ------------------------------------------------------------------ */
+/* What carries over between the integrations of one simulation: pending executions, fired
+ * `once` events, parameters the events assigned. Belongs to the handle's events; free it
+ * yourself. 0 if out of memory or handle isn't one. */
+MXN_API intptr_t mxn_event_state_new(int handle) {
+    const OtModel *M = ot_model_get(handle);
+    return M ? (intptr_t)ot_event_state_new(M) : 0;
+}
+MXN_API void mxn_event_state_free(intptr_t state) { ot_event_state_free((OtEventState *)state); }
+/* The state as doubles (ot_event_state_get / _set in events.h have the layout). */
+MXN_API int mxn_event_state_get(intptr_t state, double *buf) {
+    return ot_event_state_get((const OtEventState *)state, buf);
+}
+MXN_API int mxn_event_state_set(intptr_t state, const double *buf, int len) {
+    return ot_event_state_set((OtEventState *)state, buf, len);
+}
+
+typedef struct {
+    const OtModel *M;
+    int method, reuse_jacobian, nmax;
+    double rtol, atol, *rows; /* rows: 2 n_y scratch */
+} EventSolve;
+
+static int solve_stretch(void *ctx, double t0, double t1, double *x, double *p) {
+    const EventSolve *S = ctx;
+    const int n = S->M->n_y;
+    const intptr_t jac = (intptr_t)S->M->jac;
+    const double t[2] = {t0, t1};
+    reset_hook_stopped();
+    g_model = S->M->rhs;
+    int rc;
+    if (S->method == 0)
+        rc = mxn_radau(n, x, p, jac, S->rtol, S->atol, S->nmax, S->reuse_jacobian, 2, t, S->rows);
+    else if (S->method == 1)
+        rc = mxn_lsoda(n, x, p, jac, S->rtol, S->atol, S->nmax, 2, t, S->rows);
+    else
+        rc = mxn_cvode(n, x, p, jac, S->rtol, S->atol, S->nmax, S->method == 3, 2, t, S->rows);
+    return rc >= 0 && hook_stopped() ? MXS_HOOK_STOP : rc < 0 ? rc : 1;
+}
+
+static OtEventRows g_event_rows;
+static int g_event_n_y, g_event_n_pars;
+
+/* Integrates a handle's model with its events from t_out[0] to t_out[n_out - 1] (ascending) with
+ * mxn_radau (method 0), mxn_lsoda (1) or mxn_cvode (2: BDF, 3: Adams) and the handle's Jacobian;
+ * nmax holds between two events. y: the state, updated; pars: the caller's parameters, not
+ * changed (the events' are in state). Rows, kept until the next call or mxn_event_rows_free: one
+ * per output time, where a time on an event has the state after it; with both != 0 the state
+ * before it, and one more row after every event that assigned something. Returns the number of rows
+ * or, without any rows, the solver's negative code, -101 out of memory, -102 invalid, -110 .. -112 (OT_EVENT_*:
+ * endless cascade, too many events, invalid delay or value), -97 interrupted. */
+MXN_API int mxn_integrate_events(int handle, intptr_t state, int method, int reuse_jacobian, double rtol,
+                                 double atol, int nmax, double *y, const double *pars, int n_out,
+                                 const double *t_out, int both) {
+    const OtModel *M = ot_model_get(handle);
+    ot_event_rows_free(&g_event_rows);
+    if (!M || !M->events || !state || method < 0 || method > 3 ||
+        bad_request(M->n_y, y, rtol, atol, n_out, t_out) || t_out[n_out - 1] < t_out[0])
+        return OT_BAD_TREE;
+    EventSolve S = {M, method, reuse_jacobian, nmax, rtol, atol, NULL};
+    S.rows = malloc((size_t)(M->n_y > 0 ? 2 * M->n_y : 1) * sizeof(double));
+    if (!S.rows) return OT_NO_MEMORY;
+    g_event_rows.both = both != 0;
+    g_event_n_y = M->n_y;
+    g_event_n_pars = M->n_pars;
+    const int rc = ot_integrate_events(M, (OtEventState *)state, solve_stretch, &S, rtol, t_out[0],
+                                       t_out[n_out - 1], y, pars, n_out, t_out, &g_event_rows);
+    free(S.rows);
+    if (rc < 0) {
+        ot_event_rows_free(&g_event_rows);
+        return rc;
+    }
+    return g_event_rows.n;
+}
+/* The rows of the last mxn_integrate_events: time, state (n_y) and the parameters in force (n_pars)
+ * per row. Any pointer may be NULL. */
+MXN_API void mxn_event_rows_get(double *t, double *y, double *pars) {
+    const OtEventRows *r = &g_event_rows;
+    const size_t n = (size_t)g_event_n_y, np = (size_t)g_event_n_pars;
+    if (t && r->n > 0) memcpy(t, r->t, (size_t)r->n * sizeof(double));
+    if (y && r->n > 0) memcpy(y, r->x, (size_t)r->n * n * sizeof(double));
+    for (int k = 0; pars && k < r->n; k++)
+        memcpy(pars + (size_t)k * np, r->p + (size_t)r->snap[k] * np, np * sizeof(double));
+}
+MXN_API void mxn_event_rows_free(void) { ot_event_rows_free(&g_event_rows); }

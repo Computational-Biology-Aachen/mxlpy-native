@@ -134,6 +134,29 @@ void clear_output_grid(void) {
 }
 
 /* ------------------------------------------------------------------ */
+/* Step hook (event location, see events.c)                            */
+/* ------------------------------------------------------------------ */
+MxsStepHook step_hook = NULL;
+static void *step_hook_ctx = NULL;
+static int hook_stop_flag = 0;
+
+void set_step_hook(MxsStepHook hook, void *ctx) {
+    step_hook = hook;
+    step_hook_ctx = ctx;
+    hook_stop_flag = 0;
+}
+
+int call_step_hook(double t_old, double t, const double *y, void (*at)(double, double *, void *), void *ctx) {
+    if (!step_hook) return 0;
+    MxsDense dense = {at, ctx};
+    if (step_hook(step_hook_ctx, t_old, t, y, &dense)) hook_stop_flag = 1;
+    return hook_stop_flag;
+}
+
+int hook_stopped(void) { return hook_stop_flag; }
+void reset_hook_stopped(void) { hook_stop_flag = 0; }
+
+/* ------------------------------------------------------------------ */
 /* Input checks shared by every driver                                 */
 /* ------------------------------------------------------------------ */
 int check_run_input(int n, double t_start, double t_end, const double *y, double rtol, double atol,

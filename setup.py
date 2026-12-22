@@ -111,6 +111,7 @@ vendored = [
     "jacobian_wrapper.c",
     "op_tree.c",
     "op_tree_host.c",
+    "events.c",
     "fit_tree.c",
     # Adjoint gradients: continuous (adjoint_wrapper.c) and discrete (discrete_adjoint.c)
     "adjoint_wrapper.c",
