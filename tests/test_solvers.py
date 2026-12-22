@@ -186,3 +186,20 @@ def test_interrupt_flag_set_by_another_thread_stops_sensitivities() -> None:
         timer.join()
         _flag().value = 0
     assert rc == -97
+
+
+@_MODEL_FN
+def _rest(n: int, t: float, y: _DP, dydt: _DP, pars: _DP) -> None:  # noqa: ARG001
+    dydt[0] = 0.0
+
+
+def test_radau_end_an_ulp_short() -> None:
+    """RADAU5's last step can round to just below the end: still a success, all rows filled."""
+    lib = mxlpy_native.load()
+    lib.mxn_set_model.argtypes = [ct.c_void_p]
+    lib.mxn_set_model(ct.cast(_rest, ct.c_void_p))
+    tol, null = ct.c_double(1e-8), ct.c_void_p(0)
+    for k in range(2000):
+        t, out = _arr(0.0, 10.4 + k / 7), _arr(0.0, 0.0)
+        rc = lib.mxn_radau(1, _arr(3.0), null, null, tol, tol, 0, 0, 2, t, out)
+        assert (rc, list(out)) == (1, [3.0, 3.0]), t[1]

@@ -165,7 +165,9 @@ MXN_API int mxn_radau(int n, double *y, double *pars, intptr_t jac, double rtol,
     free(work);
     free(iwork);
     if (idid == 2) return MXS_INTERRUPTED;
-    if (idid > 0 && g_next != n_out) return -5;
+    /* the last step's x + (xend - x) can round to an ulp short of xend: y is the state there */
+    for (; idid == 1 && g_next < n_out; g_next++)
+        memcpy(y_out + (size_t)g_next * (size_t)n, y, (size_t)n * sizeof(double));
     if (idid > 0) {
         for (int i = 0; i < n; i++) {
             if (!isfinite(y[i])) return -5;
