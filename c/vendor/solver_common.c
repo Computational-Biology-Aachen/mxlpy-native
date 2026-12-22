@@ -6,10 +6,14 @@
  */
 
 #include "solver_common.h"
+#include "interrupt.h"
 #include <math.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+
+/* Stops the running solve, see interrupt.h. */
+volatile int mxs_interrupt = 0;
 
 /* ------------------------------------------------------------------ */
 /* Model function pointer                                              */

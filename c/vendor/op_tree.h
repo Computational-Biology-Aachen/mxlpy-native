@@ -114,7 +114,7 @@ enum {
 /* Node status. */
 #define OT_OK 0
 #define OT_SKIPPED 1 /* an ancestor failed (or was never run) */
-/* Failures: a negative solver code, or one of these. */
+/* Failures: a negative solver code (-97: interrupted, interrupt.h), or one of these. */
 #define OT_NOT_CONVERGED (-100) /* no steady state within the windows */
 #define OT_NO_MEMORY (-101)
 #define OT_BAD_TREE (-102)      /* inconsistent arrays, an index out of range */

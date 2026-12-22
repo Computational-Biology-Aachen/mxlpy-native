@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import ctypes as ct
 import math
+import threading
 
 import pytest
 
@@ -108,3 +109,80 @@ def test_cvode_sens_exponential_decay(adams: int, ism: int) -> None:
         assert out[3 * i + 1] == pytest.approx(-ti * x0 * e, rel=1e-7, abs=1e-12)
         assert out[3 * i + 2] == pytest.approx(e, rel=1e-7, abs=1e-12)
     assert list(y) == out[-3:]
+
+
+@_MODEL_FN
+def _oscillator(n: int, t: float, y: _DP, dydt: _DP, pars: _DP) -> None:  # noqa: ARG001
+    _EVALUATIONS.append(1)
+    if len(_EVALUATIONS) == _INTERRUPT_AT:
+        _flag().value = 1
+    dydt[0] = y[1]
+    dydt[1] = -y[0]
+
+
+_EVALUATIONS: list[int] = []
+_INTERRUPT_AT = 2000
+
+
+def _flag() -> ct.c_int:
+    lib = mxlpy_native.load()
+    lib.mxn_interrupt_flag.restype = ct.POINTER(ct.c_int)
+    return lib.mxn_interrupt_flag().contents
+
+
+@pytest.mark.parametrize("method", ["radau", "lsoda", "cvode-bdf", "cvode-adams"])
+def test_interrupt_flag_stops_a_running_solve(method: str) -> None:
+    """Code -97 a few steps after the flag is set; the next solve is unaffected."""
+    lib = mxlpy_native.load()
+    lib.mxn_set_model.argtypes = [ct.c_void_p]
+    lib.mxn_set_model(ct.cast(_oscillator, ct.c_void_p))
+
+    def solve(t_end: float) -> tuple[int, list[float]]:
+        y, pars, t, out = _arr(1.0, 0.0), _arr(0.0), _arr(0.0, t_end), _arr(*[0.0] * 4)
+        tol = ct.c_double(1e-8)
+        head = (2, y, pars, ct.c_void_p(0), tol, tol, 1_000_000)
+        if method == "radau":
+            return lib.mxn_radau(*head, 0, 2, t, out), list(out)
+        if method == "lsoda":
+            return lib.mxn_lsoda(*head, 2, t, out), list(out)
+        return lib.mxn_cvode(*head, int(method == "cvode-adams"), 2, t, out), list(out)
+
+    _EVALUATIONS.clear()
+    try:
+        assert solve(1e12)[0] == -97
+        assert len(_EVALUATIONS) < _INTERRUPT_AT + 100
+        # still set: a new solve doesn't start
+        n = len(_EVALUATIONS)
+        assert solve(1e12)[0] == -97
+        assert len(_EVALUATIONS) < n + 10
+    finally:
+        _flag().value = 0
+    _EVALUATIONS.clear()
+    rc, out = solve(1.0)
+    assert rc > 0
+    assert out[2] == pytest.approx(math.cos(1.0), rel=1e-6)
+
+
+@_MODEL_FN
+def _oscillator_aug(n: int, t: float, y: _DP, dydt: _DP, pars: _DP) -> None:  # noqa: ARG001
+    dydt[0], dydt[1] = y[1], -y[0]
+    dydt[2], dydt[3] = y[3], -y[2]
+
+
+def test_interrupt_flag_set_by_another_thread_stops_sensitivities() -> None:
+    lib = mxlpy_native.load()
+    lib.mxn_cvode_sens.restype = ct.c_int
+    y, pars, t = _arr(1.0, 0.0, 0.0, 1.0), _arr(0.0), _arr(0.0, 1e12)
+    out, stats = _arr(*[0.0] * 8), _arr(*[0.0] * 6)
+    _EVALUATIONS[:] = [1] * _INTERRUPT_AT  # past the one that sets the flag itself
+    timer = threading.Timer(0.2, lambda: setattr(_flag(), "value", 1))
+    timer.start()
+    try:
+        rc = lib.mxn_cvode_sens(
+            ct.cast(_oscillator, ct.c_void_p), None, ct.cast(_oscillator_aug, ct.c_void_p),
+            2, 1, y, pars, ct.c_double(1e-8), ct.c_double(1e-8), 5_000_000, 0, 1, 2, t, out, stats,
+        )  # fmt: skip
+    finally:
+        timer.join()
+        _flag().value = 0
+    assert rc == -97

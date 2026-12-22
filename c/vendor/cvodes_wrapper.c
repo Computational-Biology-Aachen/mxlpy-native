@@ -26,6 +26,7 @@
  * Only one solve runs at a time per process (the output buffer is global), like the others.
  */
 #include "cvodes_wrapper.h"
+#include "interrupt.h"
 #include "finite_jacobian.h"
 #include <cvodes/cvodes.h>
 #include <float.h>
@@ -206,6 +207,10 @@ static int cvs_run(CvsCtx *c, int adams, int ism, double t_start, double t_end, 
     }
   }
   while (flag >= 0 && (t_end - t) * dir > 0) {
+    if (mxs_interrupt) {
+      flag = MXS_INTERRUPTED;
+      break;
+    }
     long int steps = 0;
     CVodeGetNumSteps(mem, &steps);
     if (steps >= nmax) {
@@ -269,7 +274,8 @@ static int cvs_run(CvsCtx *c, int adams, int ism, double t_start, double t_end, 
  * or Adams-Moulton: records every step, or exactly the grid times; nmax (<= 0: 100000)
  * caps the total number of steps. Returns 1 on success, CV_ILL_INPUT (-22) on bad input,
  * CVODES' negative flag (-1 too many steps, -3 repeated error-test failures, -4 repeated
- * convergence failures, -8 the RHS kept failing, ...), CVS_STALLED or CVS_FAILED.
+ * convergence failures, -8 the RHS kept failing, ...), CVS_STALLED, CVS_FAILED or
+ * MXS_INTERRUPTED (interrupt.h).
  */
 int run_cvode(int n, double t_start, double t_end, double *y, double *rpar, double rtol, double atol,
               double h_init, int nmax, int adams) {

@@ -13,6 +13,7 @@
  */
 
 #include "f2c.h"
+#include "interrupt.h"
 #include "lsoda.h"
 #include "solver_common.h"
 #include <stdint.h>
@@ -108,9 +109,12 @@ static int solout_dispatch(integer *nr, doublereal *xold, doublereal *x,
     } else {
         record_point(*x, y);
     }
-    *irtrn = 1; /* continue */
+    *irtrn = mxs_interrupt ? -1 : 1; /* < 0 stops the solver with IDID = 2 */
     return 0;
 }
+
+/* IDID = 2: SOLOUT stopped the solver, which it only does for mxs_interrupt. */
+static int hairer_status(integer idid) { return idid == 2 ? MXS_INTERRUPTED : (int)idid; }
 
 /* The status of a run whose output buffer couldn't grow: the recorded points are incomplete. */
 #define OUTPUT_ALLOC_FAILED (-9)
@@ -135,7 +139,7 @@ static int solout_dispatch(integer *nr, doublereal *xold, doublereal *x,
  * Caller must call init_output(capacity, n) before and free_output() after, and may call
  * set_output_grid before (times monotone in the direction of integration, inside the span).
  *
- * Returns IDID:  1 = success,  2 = interrupted by SOLOUT,
+ * Returns IDID:  1 = success, -97 = interrupted (interrupt.h),
  *               -1 = bad input, -2 = too many steps,
  *               -3 = step too small (also a non-finite RHS or a blow-up),
  *               -4 = singular matrix, -9 = allocation failed
@@ -201,7 +205,7 @@ static int radau5_impl(int n, double t_start, double t_end,
 
     free(work);
     free(iwork);
-    return (int)IDID;
+    return hairer_status(IDID);
 }
 
 /* The steps every driver shares around its solver call: input checks, the trivial cases, the
@@ -284,7 +288,7 @@ static int solout_dop853(integer *nr, doublereal *xold, doublereal *x,
     } else {
         record_point(*x, y);
     }
-    *irtrn = 1;
+    *irtrn = mxs_interrupt ? -1 : 1;
     return 0;
 }
 
@@ -301,7 +305,7 @@ static int solout_dopri5(integer *nr, doublereal *xold, doublereal *x,
     } else {
         record_point(*x, y);
     }
-    *irtrn = 1;
+    *irtrn = mxs_interrupt ? -1 : 1;
     return 0;
 }
 
@@ -349,7 +353,7 @@ static int dop_impl(int n, double t_start, double t_end,
 
     free(work);
     free(iwork);
-    return (int)IDID;
+    return hairer_status(IDID);
 }
 
 /* Same contract as run_radau5; with set_output_grid the grid times come from the codes' own
@@ -432,6 +436,10 @@ static int lsoda_impl(int n, double t_start, double t_end,
         record_point(t, y);
     }
     while ((t_end - t) * dir > 0 && istate > 0) {
+        if (mxs_interrupt) {
+            istate = MXS_INTERRUPTED;
+            break;
+        }
         double tout = t_end;
         lsoda(lsoda_dispatch, n, y, &t, &tout, 1, &rtol, &atol, &itask, &istate, &iopt,
               rwork, lrw, iwork, liw, NULL, 2, &S);
@@ -462,7 +470,7 @@ static int lsoda_impl(int n, double t_start, double t_end,
  * -2 too much accuracy requested, -3 bad input, -4 repeated error test
  * failures, -5 repeated convergence failures, -6 an error weight became zero.
  * Returns -7 if the step size became negligible (a singularity, a blow-up or a
- * non-finite RHS) and -9 if allocation fails.
+ * non-finite RHS), -9 if allocation fails and -97 if interrupted (interrupt.h).
  */
 int run_lsoda(int n, double t_start, double t_end,
               double *y, double *rpar,

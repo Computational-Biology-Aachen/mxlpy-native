@@ -7,6 +7,7 @@
 #include "discrete_adjoint.h"
 #include "f2c.h"
 #include "finite_jacobian.h"
+#include "interrupt.h"
 #include "lsoda.h"
 #include "op_tree.h"
 #include <cvodes/cvodes.h>
@@ -28,8 +29,15 @@
 
 /* Bump whenever an exported signature or its meaning changes, together with ABI_VERSION
  * in mxlpy_native/__init__.py and the version MxlPy's Native integrator expects. */
-#define MXN_ABI_VERSION 15
+#define MXN_ABI_VERSION 16
 MXN_API int mxn_abi_version(void) { return MXN_ABI_VERSION; }
+
+/* The address of the interrupt flag (ABI 16, interrupt.h): writing a nonzero value from another
+ * thread stops the running solve within about one step, and any new one at once, until it is
+ * set back to 0. mxn_radau, mxn_lsoda, mxn_cvode, mxn_cvode_sens and mxn_da_* then return -97,
+ * mxn_adjoint_vjp -1097, op trees have the node status -97; a fit sees a failed evaluation, so
+ * stop it with mxn_fit_set_cancel_fn too. */
+MXN_API volatile int *mxn_interrupt_flag(void) { return &mxs_interrupt; }
 
 extern int radau5_(integer *n, U_fp fcn, doublereal *x, doublereal *y, doublereal *xend, doublereal *h,
                    doublereal *rtol, doublereal *atol, integer *itol, U_fp jac, integer *ijac, integer *mljac,
@@ -97,7 +105,7 @@ static double g_dir; /* direction of integration, +1 or -1 */
 static int solout(integer *nr, doublereal *xold, doublereal *x, doublereal *y, doublereal *cont, integer *lrc,
                   integer *n, doublereal *rpar, integer *ipar, integer *irtrn) {
     (void)xold; (void)rpar; (void)ipar;
-    *irtrn = 1;
+    *irtrn = mxs_interrupt ? -1 : 1; /* < 0 stops RADAU5 with IDID = 2 */
     while (g_next < g_n_out && (g_t_out[g_next] - *x) * g_dir <= 0) {
         double *row = g_y_out + (size_t)g_next * (size_t)*n;
         doublereal s = g_t_out[g_next];
@@ -119,7 +127,7 @@ static int solout(integer *nr, doublereal *xold, doublereal *x, doublereal *y, d
  * 100000 steps. Returns RADAU5's IDID: positive on success, -1 bad input (also no output
  * time, non-finite values, unsorted output times), -2 too many steps, -3 step too small
  * (also a non-finite right-hand side), -4 singular matrix. Returns -5 if allocation fails
- * or the result isn't finite. */
+ * or the result isn't finite, -97 if interrupted (mxn_interrupt_flag). */
 MXN_API int mxn_radau(int n, double *y, double *pars, intptr_t jac, double rtol, double atol, int nmax,
                       int reuse_jacobian, int n_out, const double *t_out, double *y_out) {
     if (bad_request(n, y, rtol, atol, n_out, t_out)) return -1;
@@ -156,6 +164,7 @@ MXN_API int mxn_radau(int n, double *y, double *pars, intptr_t jac, double rtol,
             (U_fp)no_mas, &imas, &mlmas, &mumas, (U_fp)solout, &iout, work, &lwork, iwork, &liwork, pars, &ipar, &idid);
     free(work);
     free(iwork);
+    if (idid == 2) return MXS_INTERRUPTED;
     if (idid > 0 && g_next != n_out) return -5;
     if (idid > 0) {
         for (int i = 0; i < n; i++) {
@@ -178,7 +187,7 @@ static void lsoda_jac(int *n, double *t, double *y, int *ml, int *mu, double *pd
  * requested, -3 bad input, -4 repeated error test failures, -5 repeated convergence
  * failures, -6 an error weight became zero. Returns -7 if the step size became negligible
  * (a singularity or a non-finite right-hand side), -9 if allocation fails or the result
- * isn't finite. */
+ * isn't finite, -97 if interrupted (mxn_interrupt_flag). */
 MXN_API int mxn_lsoda(int n, double *y, double *pars, intptr_t jac, double rtol, double atol, int nmax,
                       int n_out, const double *t_out, double *y_out) {
     if (bad_request(n, y, rtol, atol, n_out, t_out)) return -3;
@@ -206,6 +215,10 @@ MXN_API int mxn_lsoda(int n, double *y, double *pars, intptr_t jac, double rtol,
     g_pars = pars;
     for (; k < n_out && t_out[k] == t; k++) memcpy(y_out + (size_t)k * (size_t)n, y, (size_t)n * sizeof(double));
     while (k < n_out && istate > 0) {
+        if (mxs_interrupt) {
+            istate = MXS_INTERRUPTED;
+            break;
+        }
         double tout = t_end;
         lsoda(lsoda_fcn, n, y, &t, &tout, 1, &rtol, &atol, &itask, &istate, &iopt, rwork, lrw, iwork, liw,
               jac ? lsoda_jac : NULL, jac ? 1 : 2, &S);
@@ -259,7 +272,7 @@ static int cvode_rhs(sunrealtype t, N_Vector y, N_Vector dydt, void *user_data) 
  * failing (non-finite), -22 bad input (also no output time, non-finite values, unsorted
  * output times), ... (see cvode.h). Returns -98 if the step size became negligible (a
  * singularity, or a right-hand side that stays non-finite). Returns -99 if allocation fails or the
- * result isn't finite. */
+ * result isn't finite, -97 if interrupted (mxn_interrupt_flag). */
 MXN_API int mxn_cvode(int n, double *y, double *pars, intptr_t jac, double rtol, double atol, int nmax,
                       int adams, int n_out, const double *t_out, double *y_out) {
     if (bad_request(n, y, rtol, atol, n_out, t_out)) return CV_ILL_INPUT;
@@ -300,6 +313,10 @@ MXN_API int mxn_cvode(int n, double *y, double *pars, intptr_t jac, double rtol,
     int k = 0, tiny_steps = 0;
     for (; k < n_out && t_out[k] == t; k++) memcpy(y_out + (size_t)k * (size_t)n, y, (size_t)n * sizeof(double));
     while (k < n_out && flag >= 0) {
+        if (mxs_interrupt) {
+            flag = MXS_INTERRUPTED;
+            break;
+        }
         long int steps = 0;
         CVodeGetNumSteps(mem, &steps);
         if (steps >= nmax) {
