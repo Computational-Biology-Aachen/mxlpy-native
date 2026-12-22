@@ -784,7 +784,12 @@ static int fire(Run *R, const int *firing) {
   for (int e = 0; e < R->ne; e++)
     if (firing[e]) R->st->ahead[e] = sgn(R->trig0[e]) == -firing[e] ? firing[e] : 0;
   forget_ahead(R, R->trig0);
-  if (both && jumped && (rc = row_push(R, R->t, R->x, -1)) != 0) return rc;
+  if (both && jumped) {
+    /* a row a hair before the event (a grid time on it) and this one share their time */
+    const OtEventRows *r = R->rows;
+    const double last = r->n > R->row0 ? r->t[r->n - 1] : -INFINITY;
+    if ((rc = row_push(R, last >= R->t - window(R, R->t) ? last : R->t, R->x, -1)) != 0) return rc;
+  }
   R->back = 0.0; /* the slope before doesn't hold after a jump */
   return R->rows && !both ? rows_until(R, R->t, R->x, NULL) : 0;
 }

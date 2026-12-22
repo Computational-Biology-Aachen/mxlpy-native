@@ -80,7 +80,8 @@ typedef int (*OtSolveFn)(void *ctx, double t0, double t1, double *x, double *p);
 /* The recorded rows: t, x (n_y each), the point they belong to (-1: none) and the parameters in
  * force (snap: a row of p). Start from {0}; an integration appends. */
 typedef struct {
-  int both; /* record an event's state before it (a grid time on it) and after it */
+  int both; /* record an event's state before it (a grid time on it) and after it, at the same
+               time if the grid time is within the window */
   int n, cap;
   double *t, *x;
   int *pt, *snap;
